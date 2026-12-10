@@ -1,0 +1,446 @@
+from importlib.metadata import entry_points
+
+import numpy as np
+import pytest
+from bokeh.document import Document
+from panel.io.resources import set_resource_mode
+from panel.models import ReactiveESM
+
+from panel_perspective import PERSPECTIVE_VERSION, Perspective, PerspectiveClickEvent, Plugin
+
+data = {
+    0: [
+        "1981 01 01 00   161    28 10173   270    21     0     0     0",
+        "1981 01 01 01   111    33 10175   270    21     0     0 -9999",
+        "1981 01 01 02   111    39 10183   330    26     0     0 -9999",
+        "1981 01 01 03    94    39 10192 -9999     0     0     0 -9999",
+        "1981 01 01 04    72    39 10196 -9999     0     0     0 -9999",
+    ],
+    "year": [1981, 1981, 1981, 1981, 1981],
+}
+
+
+def test_perspective_rejects_unsupported_object():
+    with pytest.raises(ValueError, match="does not support objects of type"):
+        Perspective("not tabular")
+
+
+def test_perspective_rejects_unsupported_object_on_assignment():
+    psp = Perspective(data)
+
+    with pytest.raises(ValueError, match="does not support objects of type"):
+        psp.object = "not tabular"
+
+
+def test_perspective_int_cols(document, comm):
+    psp = Perspective(
+        data,
+        columns=[0],
+        aggregates={0: "mean"},
+        sort=[[0, "desc"]],
+        group_by=[0],
+        split_by=[0],
+        filters=[[0, "==", "None"]],
+    )
+
+    model = psp.get_root(document, comm)
+    assert isinstance(model, ReactiveESM)
+    assert "0" in model.data._source.data
+    assert model.data.columns == ["0"]
+    assert model.data.group_by == ["0"]
+    assert model.data.split_by == ["0"]
+    assert model.data.aggregates == {"0": "mean"}
+    assert model.data.filters == [["0", "==", "None"]]
+    assert model.data.sort == [["0", "desc"]]
+
+    psp2 = Perspective(data)
+
+    psp2._process_events({
+        "columns": ["0"],
+        "group_by": ["0"],
+        "split_by": ["0"],
+        "aggregates": {"0": "mean"},
+        "filters": [["0", "==", "None"]],
+        "sort": [["0", "desc"]],
+    })
+
+    assert psp2.columns == [0]
+    assert psp2.group_by == [0]
+    assert psp2.split_by == [0]
+    assert psp2.aggregates == {0: "mean"}
+    assert psp2.sort == [[0, "desc"]]
+    assert psp2.filters == [[0, "==", "None"]]
+
+
+def test_perspective_can_drag_to_filter():
+    msg = {"filters": [["Curve", "==", None, "integer", "sum"]]}
+    actual = Perspective()._process_property_change(msg)
+    assert actual == msg
+
+
+def test_perspective_can_filter_to_value():
+    msg = {"filters": [["Curve", "==", 4]]}
+    actual = Perspective()._process_property_change(msg)
+    assert actual == msg
+
+
+def test_perspective_can_drag_to_sort():
+    msg = {"sort": [["Curve"]]}
+    actual = Perspective()._process_property_change(msg)
+    assert actual == msg
+
+
+def test_perspective_can_sort_desc():
+    msg = {"sort": [["Curve", "desc"]]}
+    actual = Perspective()._process_property_change(msg)
+    assert actual == msg
+
+
+def _polars_frame(data):
+    pl = pytest.importorskip("polars")
+    return pl.DataFrame(data)
+
+
+def _pyarrow_frame(data):
+    pa = pytest.importorskip("pyarrow")
+    return pa.table(data)
+
+
+def _pandas_frame(data):
+    pd = pytest.importorskip("pandas")
+    return pd.DataFrame(data)
+
+
+def _column(df, col):
+    from panel.util.dataframe import to_narwhals
+
+    return to_narwhals(df)[col].to_list()
+
+
+@pytest.fixture(params=[_polars_frame, _pyarrow_frame], ids=["polars", "pyarrow"])
+def indexless_backend(request):
+    return request.param
+
+
+@pytest.mark.parametrize("backend", [_pandas_frame, _polars_frame, _pyarrow_frame])
+def test_perspective_applies_dataframe(backend):
+    assert Perspective.applies(backend({"a": [1, 2]})) == 0
+
+
+def test_perspective_indexless_frame(indexless_backend, document, comm):
+    import datetime as dt
+
+    df = indexless_backend({
+        "int": [1, 2],
+        "float": [1.5, 2.5],
+        "str": ["a", "b"],
+        "bool": [True, False],
+        "datetime": [dt.datetime(2020, 1, 1), dt.datetime(2020, 1, 2)],
+    })
+    psp = Perspective(df, columns=["int", "str"])
+
+    model = psp.get_root(document, comm)
+
+    assert list(model.data._source.data) == ["int", "float", "str", "bool", "datetime"]
+    assert list(model.data._source.data["int"]) == [1, 2]
+    assert list(model.data._source.data["str"]) == ["a", "b"]
+    assert model.data._schema == {
+        "int": "integer",
+        "float": "float",
+        "str": "string",
+        "bool": "boolean",
+        "datetime": "datetime",
+    }
+    assert model.data.columns == ["int", "str"]
+
+
+def test_perspective_polars_categorical(document, comm):
+    pl = pytest.importorskip("polars")
+    df = pl.DataFrame({"cat": ["a", "b"]}, schema={"cat": pl.Categorical})
+
+    model = Perspective(df).get_root(document, comm)
+
+    assert model.data._schema == {"cat": "string"}
+    assert list(model.data._source.data["cat"]) == ["a", "b"]
+
+
+@pytest.mark.parametrize("rollover", [None, 2])
+def test_perspective_indexless_stream(indexless_backend, rollover, document, comm):
+    df = indexless_backend({"a": [1, 2], "b": ["x", "y"]})
+    psp = Perspective(df)
+    model = psp.get_root(document, comm)
+    events = []
+    psp.param.watch(events.append, "object")
+
+    psp.stream({"a": [3], "b": ["z"]}, rollover=rollover)
+
+    expected = [1, 2, 3][-(rollover or 3):]
+    assert type(psp.object) is type(df)
+    assert _column(psp.object, "a") == expected
+    assert list(model.data._source.data["a"]) == expected
+    assert len(events) == 1
+
+
+def test_perspective_pandas_stream_does_not_duplicate(document, comm):
+    psp = Perspective(_pandas_frame({"a": [1, 2]}))
+    model = psp.get_root(document, comm)
+
+    psp.stream({"a": [3]})
+
+    assert list(model.data._source.data["a"]) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("rollover", [None, 2])
+def test_perspective_pandas_stream_shares_columns(document, comm, rollover):
+    pd = pytest.importorskip("pandas", minversion="3.0.0")
+    psp = Perspective(pd.DataFrame({"a": [1, 2], "b": [np.nan, 2.5]}))
+    model = psp.get_root(document, comm)
+
+    psp.stream({"a": [3], "b": [3.5]}, rollover=rollover)
+
+    assert list(psp.object.columns) == ["a", "b"]
+    assert list(model.data._source.data["a"]) == [1, 2, 3][-(rollover or 3):]
+    for col in psp.object.columns:
+        assert np.shares_memory(psp.object[col].to_numpy(), model.data._source.data[col])
+
+
+def test_perspective_pandas_stream_keeps_index(document, comm):
+    psp = Perspective(_pandas_frame({"a": [1, 2]}))
+    psp.get_root(document, comm)
+
+    psp.stream({"a": [3]})
+
+    assert list(psp.object.columns) == ["a"]
+    model = psp.get_root(document, comm)
+    assert list(model.data._source.data["index"]) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("stream", [{"a": [1]}, {"a": 1}])
+def test_perspective_pandas_stream_into_empty(document, comm, stream):
+    pd = pytest.importorskip("pandas")
+    psp = Perspective(pd.DataFrame({"a": []}, dtype="int64"))
+    model = psp.get_root(document, comm)
+
+    psp.stream(stream)
+
+    assert list(model.data._source.data["index"]) == [0]
+    assert list(model.data._source.data["a"]) == [1]
+
+
+def test_perspective_pandas_patch_does_not_write_streamed_columns(document, comm):
+    psp = Perspective(_pandas_frame({"a": [1, 2]}))
+    model = psp.get_root(document, comm)
+    psp.stream({"a": [3]})
+    old = model.data._source.data["a"]
+
+    psp.patch({"a": [(1, 20)]})
+
+    assert list(old) == [1, 2, 3]
+    assert list(model.data._source.data["a"]) == [1, 20, 3]
+    assert list(psp.object["a"]) == [1, 20, 3]
+
+
+def test_perspective_pandas_queued_updates(server_document):
+    from bokeh.document.events import ColumnsPatchedEvent, ColumnsStreamedEvent
+    from panel.io.state import set_curdoc
+
+    psp = Perspective(_pandas_frame({"a": [10, 11]}))
+    server_document.session_context.session = None
+    model = psp.get_root(server_document)
+    server_document.add_root(model)
+    events = []
+    server_document.on_change(events.append)
+
+    with set_curdoc(Document()):
+        psp.stream({"a": [12]}, rollover=3)
+        psp.patch({"a": [(1, 20)]})
+        psp.stream({"a": [13]}, rollover=3)
+    callback, = server_document.session_callbacks
+    callback.callback()
+
+    events = [e for e in events if isinstance(e, (ColumnsStreamedEvent, ColumnsPatchedEvent))]
+    assert [type(e) for e in events] == [ColumnsStreamedEvent, ColumnsPatchedEvent, ColumnsStreamedEvent]
+    assert [e.rollover for e in events if isinstance(e, ColumnsStreamedEvent)] == [3, 3]
+    assert list(model.data._source.data["a"]) == [20, 12, 13]
+    assert list(model.data._source.data["index"]) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("backend", [_pandas_frame, _polars_frame, _pyarrow_frame])
+def test_perspective_stream_new_view(backend, document, comm):
+    psp = Perspective(backend({"a": [1, 2]}))
+    psp.get_root(document, comm)
+
+    psp.stream({"a": [3]})
+
+    model = psp.get_root(document, comm)
+    assert list(model.data._source.data["a"]) == [1, 2, 3]
+
+
+def test_perspective_indexless_patch(indexless_backend, document, comm):
+    df = indexless_backend({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    psp = Perspective(df)
+    model = psp.get_root(document, comm)
+
+    psp.patch({"a": [(0, 10), (slice(1, 3), [20, 30])], "b": [(1, "Y")]})
+
+    assert type(psp.object) is type(df)
+    assert _column(psp.object, "a") == [10, 20, 30]
+    assert _column(psp.object, "b") == ["x", "Y", "z"]
+    assert list(model.data._source.data["a"]) == [10, 20, 30]
+    assert list(model.data._source.data["b"]) == ["x", "Y", "z"]
+
+
+def test_perspective_pandas_patch_dict(document, comm):
+    pd = pytest.importorskip("pandas")
+    df = pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    psp = Perspective(df)
+    model = psp.get_root(document, comm)
+
+    psp.patch({"a": [(0, 10), (slice(1, 3), [20, 30])], "b": [(1, "Y")]})
+
+    assert psp.object is df
+    assert df.to_dict("list") == {"a": [10, 20, 30], "b": ["x", "Y", "z"]}
+    assert list(model.data._source.data["a"]) == [10, 20, 30]
+    assert list(model.data._source.data["b"]) == ["x", "Y", "z"]
+
+
+def test_perspective_patch_slice_scalar(document, comm):
+    pd = pytest.importorskip("pandas")
+    psp = Perspective(pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]}))
+    model = psp.get_root(document, comm)
+
+    psp.patch({"b": [(slice(0, 2), "w")]})
+
+    assert psp.object["b"].tolist() == ["w", "w", "z"]
+    assert list(model.data._source.data["b"]) == ["w", "w", "z"]
+
+
+def test_perspective_pandas_patch_dataframe_custom_index(document, comm):
+    pd = pytest.importorskip("pandas")
+    psp = Perspective(pd.DataFrame({"a": [1, 2, 3]}, index=[10, 20, 30]))
+    model = psp.get_root(document, comm)
+
+    psp.patch(pd.DataFrame({"a": [5]}, index=[20]))
+
+    assert psp.object["a"].tolist() == [1, 5, 3]
+    assert list(model.data._source.data["a"]) == [1, 5, 3]
+
+
+def test_perspective_pandas_patch_series(document, comm):
+    pd = pytest.importorskip("pandas")
+    psp = Perspective(pd.DataFrame({"a": [1, 2], "b": ["x", "y"]}))
+    model = psp.get_root(document, comm)
+
+    psp.patch(pd.Series({"index": 1, "a": 9, "b": "z"}))
+
+    assert psp.object.to_dict("list") == {"a": [1, 9], "b": ["x", "z"]}
+    assert list(model.data._source.data["b"]) == ["x", "z"]
+
+
+def test_perspective_dict_patch(document, comm):
+    psp = Perspective({"a": np.array([1, 2])})
+    model = psp.get_root(document, comm)
+
+    psp.patch({"a": [(0, 5)]})
+
+    assert list(psp.object["a"]) == [5, 2]
+    assert list(model.data._source.data["a"]) == [5, 2]
+
+
+def test_perspective_theme_follows_config_theme():
+    from panel.config import config
+
+    with config.set(theme="dark"):
+        assert Perspective(data).theme == "pro-dark"
+        assert Perspective(data, theme="nord").theme == "nord"
+    assert Perspective(data).theme == "pro"
+
+
+@pytest.mark.parametrize("theme, expected", [
+    ("material", "pro"), ("material-dark", "pro-dark"), ("velvet", "velvet"),
+])
+def test_perspective_theme_on_model(document, comm, theme, expected):
+    psp = Perspective(data, theme=theme)
+
+    model = psp.get_root(document, comm)
+
+    assert model.data.theme == expected
+
+
+def test_perspective_theme_stylesheet(document, comm):
+    model = Perspective(data).get_root(document, comm)
+
+    assert any(
+        (hasattr(ss, "url") and "themes.css" in ss.url)
+        or (hasattr(ss, "css") and "--psp-theme-name" in ss.css)
+        or (isinstance(ss, str) and "--psp-theme-name" in ss)
+        for ss in model.stylesheets
+    )
+
+
+@pytest.mark.parametrize("plugin", ["d3_y_bar", "box", "density", "map_scatter"])
+def test_perspective_plugin(document, comm, plugin):
+    psp = Perspective(data, plugin=plugin)
+
+    model = psp.get_root(document, comm)
+
+    assert model.data.plugin == plugin
+
+
+def test_perspective_unset_columns(document, comm):
+    psp = Perspective(data, columns=["year"])
+
+    model = psp.get_root(document, comm)
+    psp.columns = None
+
+    assert model.data.columns is None
+
+
+def test_perspective_click_event_dispatch():
+    received = []
+    psp = Perspective(data, on_click=received.append)
+    psp._handle_msg({
+        "type": "click",
+        "config": {"filter": []},
+        "column_names": ["year"],
+        "row": {"year": 1981},
+    })
+    assert len(received) == 1
+    assert isinstance(received[0], PerspectiveClickEvent)
+    assert received[0].config == {"filter": []}
+    assert received[0].column_names == ["year"]
+    assert received[0].row == {"year": 1981}
+    assert "PerspectiveClickEvent" in repr(received[0])
+
+
+def test_perspective_controls():
+    psp = Perspective(data)
+    controls = psp.controls(jslink=True)
+    assert controls is not None
+    assert "_schema" not in psp._linkable_params
+    assert "_source" not in psp._linkable_params
+    assert "_wasm_bundle" not in psp._linkable_params
+    assert "plugin" in psp._linkable_params
+    assert "theme" in psp._linkable_params
+
+
+def test_perspective_inline_wasm_shared_per_document(document, comm):
+    p1 = Perspective(data)
+    p2 = Perspective(data)
+    with set_resource_mode("inline"):
+        m1 = p1.get_root(document, comm)
+        m2 = p2.get_root(document, comm)
+    assert m1.data._wasm_bundle is not None
+    assert m1.data._wasm_bundle is m2.data._wasm_bundle
+
+    with set_resource_mode("cdn"):
+        m3 = p1.get_root(Document(), comm)
+    assert m3.data._wasm_bundle is None
+
+
+def test_perspective_exports_and_entry_point():
+    assert PERSPECTIVE_VERSION == "5.12.0"
+    assert Plugin.GRID.value == "datagrid"
+    eps = entry_points(group="panel.extensions")
+    names = {ep.name: ep.value for ep in eps}
+    assert names.get("perspective") == "panel_perspective"
