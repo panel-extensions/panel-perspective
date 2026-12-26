@@ -3,9 +3,10 @@ from io import BytesIO
 import panel.io.resources as resources
 import pytest
 from bokeh.resources import CDN, INLINE
+from panel.config import config
 from panel.io.resources import set_resource_mode
 
-from panel_perspective import Perspective
+from panel_perspective import PERSPECTIVE_VERSION, Perspective
 
 pytestmark = pytest.mark.parametrize("assets", ["0.1.0rc1", "0.1.0.post1+g1234567"], indirect=True)
 
@@ -30,6 +31,7 @@ def test_notebook(assets, document, comm):
     else:
         assert model.bundle != "url"
         assert "pnx-perspective-viewer" in model.esm.source
+        assert model.data.esm_constants == {"perspective_version": PERSPECTIVE_VERSION, "npm_cdn": config.npm_cdn}
         assert assets.dist not in resources.EXTENSION_CDN
 
 
