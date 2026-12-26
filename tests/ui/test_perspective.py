@@ -6,6 +6,7 @@ pytest.importorskip("playwright")
 from panel.config import config
 from panel.layout import Column, Row
 from panel.tests.util import serve_component, wait_until
+from panel.widgets import Button
 from playwright.sync_api import expect
 
 from panel_perspective import PERSPECTIVE_VERSION, Perspective
@@ -306,6 +307,54 @@ def test_perspective_stream(page, perspective_data):
     wait_until(lambda: _view_data(page)["C"] == ["foo5", "foo6", "foo7"], page)
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_perspective_shrinking_rollover(page, mixed):
+    def data(rows):
+        columns = {"A": list(map(float, rows))}
+        if mixed:
+            columns["B"] = list(map(str, rows))
+        return columns
+
+    perspective = Perspective(pd.DataFrame(data(range(5))))
+    stream = Button(label="Stream")
+    stream.on_click(lambda event: perspective.stream(data([4 + stream.clicks]), rollover=3))
+    patch = Button(label="Patch")
+    patch.on_click(lambda event: perspective.patch({"A": [(0, 10.0)]}))
+    serve_component(page, Column(stream, patch, perspective))
+    wait_for_viewer(page)
+
+    def check(expected):
+        wait_until(lambda: _view_data(page)["A"][0] == expected["A"][0], page)
+        assert _view_data(page) == expected
+        assert page.evaluate("""() => {
+          const source = [...Bokeh.documents[0]._all_models.values()].find(m => m.type === "ColumnDataSource")
+          return Object.fromEntries(source.columns().map(col => [col, Array.from(source.get_array(col))]))
+        }""") == expected
+
+    for start in [3, 4]:
+        page.get_by_role("button", name="Stream").click()
+        rows = list(range(start, start + 3))
+        check({"index": rows, **data(rows)})
+    page.get_by_role("button", name="Patch").click()
+    check({"index": rows, **data(rows), "A": [10, 5, 6]})
+
+
+def test_perspective_patch_during_schema_change(page, perspective_data):
+    pane = Perspective(perspective_data)
+    change = Button(label="Change")
+
+    def update(event):
+        pane.object = pd.DataFrame({"X": [1, 2]})
+        pane.patch({"X": [(1, 10)]})
+
+    change.on_click(update)
+    serve_component(page, Column(change, pane))
+    wait_for_viewer(page)
+    page.get_by_role("button", name="Change").click()
+    wait_until(lambda: _save(page)["columns"] == ["index", "X"], page)
+    wait_until(lambda: _view_data(page)["X"] == [1, 10], page)
+
+
 def test_perspective_patch(page, perspective_data):
     perspective = Perspective(perspective_data)
 
@@ -321,12 +370,12 @@ def test_perspective_patch(page, perspective_data):
 
 def test_perspective_update_object_keeps_config(page, perspective_data):
     perspective = Perspective(perspective_data, group_by=["B"])
-
-    serve_component(page, perspective)
+    replace = Button(label="Replace data")
+    replace.on_click(lambda event: perspective.param.update(object=perspective_data.iloc[:3]))
+    serve_component(page, Column(replace, perspective))
 
     wait_for_viewer(page)
-
-    perspective.object = perspective_data.iloc[:3]
+    page.get_by_role("button", name="Replace data").click()
 
     wait_until(lambda: _num_rows(page) == 3, page, timeout=20000)
     wait_until(lambda: _save(page)["group_by"] == ["B"], page, timeout=20000)
@@ -580,23 +629,98 @@ def _hosted_tables(page):
     }""")
 
 
+@pytest.mark.parametrize("failure", ["update", "restore", "attached"])
+def test_perspective_failed_reload_keeps_previous_table(page, failure):
+    pane = Perspective({"A": [1]})
+    change = Button(label="Change")
+    change.on_click(lambda event: pane.param.update(object={f"B{change.clicks}": [2]}))
+    serve_component(page, Column(change, pane))
+    wait_for_viewer(page)
+    original = _save(page)["table"]
+    page.locator("perspective-viewer").evaluate("""async (viewer, failure) => {
+      const fail = () => {
+        window.failed = true
+        throw Error('Simulated ' + failure)
+      }
+      if (failure === 'update') {
+        const client = Object.getPrototypeOf(await viewer.getClient())
+        const create = client.table
+        client.table = async function(...args) {
+          client.table = create
+          const table = await create.apply(this, args)
+          table.update = fail
+          return table
+        }
+      } else {
+        const restore = viewer.restore.bind(viewer)
+        Object.defineProperty(viewer, 'restore', {configurable: true, value: async config => {
+          delete viewer.restore
+          if (failure === 'attached') await restore(config)
+          fail()
+        }})
+      }
+    }""", failure)
+
+    page.get_by_role("button", name="Change").click()
+    page.wait_for_function("window.failed", timeout=5000)
+    wait_until(lambda: _hosted_tables(page) == [original], page)
+    assert _view_data(page) == {"A": [1]}
+    page.get_by_role("button", name="Change").click()
+    wait_until(lambda: _view_data(page) == {"B2": [2]}, page)
+    wait_until(lambda: len(_hosted_tables(page)) == 1, page)
+
+
+def test_perspective_rerender_discards_previous_viewer(page, perspective_data):
+    pane = Perspective(perspective_data)
+    serve_component(page, pane)
+    wait_for_viewer(page)
+    model, _ = next(iter(pane._models.values()))
+    previous = _save(page)["table"]
+    page.evaluate("id => Bokeh.index.find_one_by_id(id).render_esm()", model.id)
+    wait_for_viewer(page)
+    wait_until(lambda: previous not in _hosted_tables(page), page)
+    assert _view_data(page)["A"] == list(range(5))
+
+
+def test_perspective_last_viewer_releases_worker(page, perspective_data):
+    pane = Perspective(perspective_data)
+    toggle = Button(label="Toggle")
+    col = Column(toggle, pane)
+    toggle.on_click(lambda event: col.remove(pane) if pane in col else col.append(pane))
+    serve_component(page, col)
+    wait_for_viewer(page)
+    page.locator("perspective-viewer").evaluate("""async viewer => {
+      const client = Object.getPrototypeOf(await viewer.getClient())
+      const terminate = client.terminate
+      client.terminate = function() {
+        window.terminated = true
+        return terminate.call(this)
+      }
+    }""")
+    page.get_by_role("button", name="Toggle").click()
+    page.wait_for_function("window.terminated", timeout=5000)
+    page.get_by_role("button", name="Toggle").click()
+    wait_for_viewer(page)
+    assert _num_rows(page) == 5
+
+
 def test_perspective_remove_frees_table(page, perspective_data):
     p1 = Perspective(perspective_data, height=300)
     p2 = Perspective(perspective_data, height=300)
-    col = Column(p1, p2)
-
+    toggle = Button(label="Toggle")
+    col = Column(toggle, p1, p2)
+    toggle.on_click(lambda event: col.remove(p2) if p2 in col else col.append(p2))
     msgs, _ = serve_component(page, col)
 
     wait_for_viewer(page, count=2)
 
     assert len(_hosted_tables(page)) == 2
 
-    col.remove(p2)
-
+    page.get_by_role("button", name="Toggle").click()
     expect(page.locator("perspective-viewer")).to_have_count(1)
     wait_until(lambda: len(_hosted_tables(page)) == 1, page)
 
-    col.append(p2)
+    page.get_by_role("button", name="Toggle").click()
 
     wait_for_viewer(page, count=2)
     assert _num_rows(page, 1) == 5
@@ -606,8 +730,11 @@ def test_perspective_remove_frees_table(page, perspective_data):
 def test_perspective_reload_during_removal_frees_table(page, perspective_data):
     p1 = Perspective(perspective_data, height=300)
     p2 = Perspective(perspective_data, height=300)
-    col = Column(p1, p2)
-
+    change = Button(label="Change")
+    remove = Button(label="Remove")
+    col = Column(change, remove, p1, p2)
+    change.on_click(lambda event: p2.param.update(object=pd.DataFrame({"X": [1, 2], "Y": ["a", "b"]})))
+    remove.on_click(lambda event: col.remove(p2))
     serve_component(page, col)
 
     wait_for_viewer(page, count=2)
@@ -618,23 +745,20 @@ def test_perspective_reload_during_removal_frees_table(page, perspective_data):
     page.locator("perspective-viewer").first.evaluate("""async (viewer) => {
       const proto = Object.getPrototypeOf(await viewer.getClient())
       const table = proto.table
-      window.__tables_requested = 0
-      window.__tables_created = 0
       proto.table = async function(...args) {
-        window.__tables_requested++
-        await new Promise((resolve) => setTimeout(resolve, 500))
+        await new Promise(resolve => { window.releaseTable = resolve })
         const created = await table.apply(this, args)
-        window.__tables_created++
+        window.tableCreated = true
         return created
       }
     }""")
 
-    p2.object = pd.DataFrame({"X": [1, 2], "Y": ["a", "b"]})
-    wait_until(lambda: page.evaluate("() => window.__tables_requested") == 1, page)
-    col.remove(p2)
-
+    page.get_by_role("button", name="Change").click()
+    page.wait_for_function("!!window.releaseTable")
+    page.get_by_role("button", name="Remove").click()
     expect(page.locator("perspective-viewer")).to_have_count(1)
-    wait_until(lambda: page.evaluate("() => window.__tables_created") == 1, page)
+    page.evaluate("window.releaseTable()")
+    page.wait_for_function("window.tableCreated")
     wait_until(lambda: len(_hosted_tables(page)) == 1, page)
 
 

@@ -7,11 +7,13 @@ import base64
 import datetime as dt
 import functools
 import hashlib
+import inspect
 import json
 import mimetypes
 import os
 import sys
 import typing as t
+from contextlib import nullcontext
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -20,6 +22,7 @@ from weakref import WeakKeyDictionary
 import bokeh.core.properties as bp
 import numpy as np
 import param
+from bokeh.document.events import ColumnDataChangedEvent
 from bokeh.embed.bundle import extension_dirs
 from bokeh.models import ColumnDataSource
 from panel.config import config
@@ -427,6 +430,7 @@ class Perspective(JSComponent, Pane, ReactiveData):
         "selection": None,
     }
 
+    # The source and schema are updated together by _sync_cds, never by Pane.
     _rerender_params: t.ClassVar[list[str]] = []
 
     _updates: t.ClassVar[bool] = True
@@ -589,11 +593,7 @@ class Perspective(JSComponent, Pane, ReactiveData):
             doc = m.document
             # Update source data before _schema inside a single document hold so
             # the frontend reloads with the new data already in place.
-            if schema_changed and doc is not None:
-                with hold(doc):
-                    self._apply_update(named_events, msg, m.data._source, ref)
-                    self._apply_update(named_events, {"_schema": schema}, m, ref)
-            else:
+            with hold(doc) if schema_changed and doc is not None else nullcontext():
                 self._apply_update(named_events, msg, m.data._source, ref)
                 if schema_changed:
                     self._apply_update(named_events, {"_schema": schema}, m, ref)
@@ -608,20 +608,18 @@ class Perspective(JSComponent, Pane, ReactiveData):
         for ref, (m, _) in self._models.copy().items():
             self._apply_update(named_events, msg, m.data._source.selected, ref)
 
-    @updating
-    def _stream(self, stream, rollover: int | None = None) -> None:
-        self._processed, self._data = self._get_data()
-        super()._stream(stream, rollover)
+    if "data" not in inspect.signature(ReactiveData._apply_stream).parameters:
+        # Panel 1.11 does not pass the column snapshot to queued stream callbacks.
+        @updating
+        def _stream(self, stream, rollover: int | None = None) -> None:
+            self._processed, self._data = self._get_data()
+            super()._stream((stream, self._data), rollover)
 
-    def stream(
-        self,
-        stream_value,
-        rollover: int | None = None,
-        reset_index: bool = True,
-    ) -> None:
-        # Handle dict-to-DataFrame rollover forwarding and empty pandas DataFrames
-        # consistently across Panel 1.6.2+ and newer releases.
-        if not is_indexless(self._processed) and not isinstance(self._processed, dict) and "pandas" in sys.modules:
+        def stream(self, stream_value, rollover: int | None = None, reset_index: bool = True) -> None:
+            # Use the DataFrame path for rows too: 1.11 drops rollover for dicts
+            # and Series, and loses the index name when resetting a DataFrame.
+            if isinstance(self._processed, dict) or is_indexless(self._processed) or "pandas" not in sys.modules:
+                return super().stream(stream_value, rollover=rollover, reset_index=reset_index)
             import pandas as pd
 
             if isinstance(stream_value, dict):
@@ -629,39 +627,36 @@ class Perspective(JSComponent, Pane, ReactiveData):
                     stream_value = pd.DataFrame(stream_value)
                 except ValueError:
                     stream_value = pd.Series(stream_value)
-            if isinstance(self._processed, pd.DataFrame) and len(self._processed) == 0:
-                if isinstance(stream_value, pd.DataFrame):
-                    if reset_index:
-                        stream_value = stream_value.reset_index(drop=True)
-                    combined = pd.concat([self._processed, stream_value])
-                    if rollover is not None:
-                        combined = combined.iloc[-rollover:]
-                    with param.discard_events(self):
-                        self._update_data(combined)
-                    try:
-                        self._updating = True
-                        self.param.trigger(self._data_params[0])
-                    finally:
-                        self._updating = False
-                    self._stream(stream_value, rollover)
-                    return
-                elif isinstance(stream_value, pd.Series):
-                    self._processed.loc[0] = stream_value
-                    with param.discard_events(self):
-                        self._update_data(self._processed)
-                    self._stream(self._processed.iloc[-1:], rollover)
-                    return
-        super().stream(stream_value, rollover=rollover, reset_index=reset_index)
+            if isinstance(stream_value, pd.Series):
+                stream_value = pd.DataFrame([stream_value], columns=self._processed.columns)
+                reset_index = True
+            if reset_index and isinstance(stream_value, pd.DataFrame):
+                index = self._processed.index
+                start = index.max() + 1 if len(index) else 0
+                stream_value = stream_value.reset_index(drop=True)
+                stream_value.index = pd.RangeIndex(start, start + len(stream_value), name=index.name)
+                reset_index = False
+            super().stream(stream_value, rollover=rollover, reset_index=reset_index)
 
-    def _apply_stream(self, ref: str, model: t.Any, stream, rollover: int | None) -> None:
+    def _apply_stream(self, ref: str, model: t.Any, stream, rollover: int | None, data=None) -> None:
+        if data is None:  # Panel 1.11
+            stream, data = stream
+        source = model.data._source
+        if rollover is not None and len(next(iter(source.data.values()), ())) > rollover:
+            # BokehJS can retain stale rows when the window shrinks. Hold a
+            # snapshot so a later stream cannot change this event's payload.
+            hint = ColumnDataChangedEvent(source.document, source, "data", data=data)
+            old = dict(source.data)
+            dict.update(source.data, data)
+            source.trigger("data", old, source.data, hint=hint)
+            return
         self._changing[ref] = ["data"]
         try:
-            model.data._source.stream(stream, rollover)
+            source.stream(stream, rollover)
         finally:
             del self._changing[ref]
-        # Bokeh concatenates onto its own copy of each column, share ours instead
-        if self._data is not None:
-            dict.update(model.data._source.data, self._data)
+        # Share the pane's columns instead of Bokeh's concatenated copies.
+        dict.update(source.data, data)
 
     def _apply_patch(self, ref: str, model: t.Any, patch) -> None:
         data = model.data._source.data
@@ -755,13 +750,6 @@ class Perspective(JSComponent, Pane, ReactiveData):
         if params.get("aggregates"):
             params["aggregates"] = {self._as_digit(col): agg for col, agg in params["aggregates"].items()}
         return params
-
-    def _update_pane(self, *events) -> None:
-        if not self._sent_by_stream(events):
-            super()._update_pane(*events)
-
-    def _update(self, ref: str | None = None, model: Model | None = None) -> None:
-        pass
 
     def _handle_msg(self, data: t.Any) -> None:
         if isinstance(data, dict) and data.get("type") == "click":
