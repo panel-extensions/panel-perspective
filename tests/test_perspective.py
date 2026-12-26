@@ -363,12 +363,18 @@ def test_perspective_pandas_patch_dict(document, comm):
     assert list(model.data._source.data["b"]) == ["x", "Y", "z"]
 
 
-def test_perspective_patch_slice_scalar(document, comm):
+def test_perspective_patch_slice_scalar(document):
     pd = pytest.importorskip("pandas")
     psp = Perspective(pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]}))
-    model = psp.get_root(document, comm)
+    model = psp.get_root(document)
+    document.add_root(model)
+    events = []
+    document.on_change(events.append)
 
     psp.patch({"b": [(slice(0, 2), "w")]})
+
+    event, = (e for e in events if isinstance(e, ColumnsPatchedEvent))
+    assert event.patches == {"b": [(slice(0, 2), ["w", "w"])]}
 
     assert psp.object["b"].tolist() == ["w", "w", "z"]
     assert list(model.data._source.data["b"]) == ["w", "w", "z"]

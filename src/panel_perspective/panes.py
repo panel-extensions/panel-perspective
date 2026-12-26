@@ -631,6 +631,16 @@ class Perspective(BundledComponent, JSComponent, Pane, ReactiveData):
 
     def _apply_patch(self, ref: str, model: t.Any, patch) -> None:
         data = model.data._source.data
+        # Bokeh 3.11 requires one value per row in a slice patch.
+        patch = {
+            col: [
+                (index, [value] * len(range(*index.indices(len(data[col])))))
+                if isinstance(index, slice) and (isinstance(value, (str, bytes)) or not hasattr(value, "__len__"))
+                else (index, value)
+                for index, value in patches
+            ]
+            for col, patches in patch.items()
+        }
         # Bokeh patches in place, which must not write into the shared columns
         dict.update(data, {col: np.array(data[col]) for col in patch})
         self._changing[ref] = ["data"]
