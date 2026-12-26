@@ -2,7 +2,7 @@
 requires = [
     "hatchling",
     "hatch-vcs",
-    "panel>=1.11.0",
+    "panel>=1.11",
     "packaging",
 ]
 build-backend = "hatchling.build"
@@ -15,6 +15,9 @@ artifacts = ["src/panel_perspective/dist/**"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/panel_perspective"]
+
+[tool.hatch.build.hooks.vcs]
+version-file = "src/panel_perspective/_version.py"
 
 [tool.hatch.build.hooks.custom]
 path = 'hatch_build.py'
@@ -47,7 +50,7 @@ classifiers = [
 dependencies = [
     "numpy",
     "packaging",
-    "panel >=1.11.0",
+    "panel >=1.11",
 ]
 
 [project.entry-points."panel.extensions"]
@@ -70,7 +73,9 @@ dev = [
     "pytest",
     "pytest-asyncio",
     "pytest-rerunfailures",
+    "pytest-timeout",
     "pytest-xdist",
+    "build",
     "watchfiles",
 ]
 

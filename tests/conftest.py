@@ -1,8 +1,29 @@
 """Holds fixtures and configuration for the test suite."""
 
+from unittest.mock import patch
+
 import pytest
 from panel.config import config
+from panel.io.resources import EXTENSION_CDN
 from panel.tests.conftest import comm, document, server_cleanup, server_document  # noqa: F401
+
+from panel_perspective import Perspective
+from panel_perspective._bundle import Assets
+from panel_perspective.panes import DIST_PATH
+
+
+@pytest.fixture
+def assets(monkeypatch, request):
+    """Use a known build version independently of the checkout's tag."""
+    monkeypatch.setenv("PANEL_INLINE", "false")
+    monkeypatch.delenv("BOKEH_RESOURCES", raising=False)
+    monkeypatch.setattr(config, "autoreload", False)
+    with patch.dict(EXTENSION_CDN):
+        EXTENSION_CDN.pop(DIST_PATH, None)
+        assets = Assets("panel-perspective", DIST_PATH, getattr(request, "param", "0.1.0"))
+        monkeypatch.setattr(Perspective, "_assets", assets)
+        yield assets
+
 
 optional_markers = {
     "ui": {

@@ -1,11 +1,16 @@
+from pathlib import Path
+from urllib.parse import urlparse
+
 import pandas as pd
 import pytest
 
 pytest.importorskip("playwright")
 
+import bokeh
+from bokeh.util.paths import bokehjsdir
 from panel.config import config
 from panel.layout import Column, Row
-from panel.tests.util import serve_component, wait_until
+from panel.tests.util import CDN_DIST_PATTERN, serve_component, serve_local_dist, wait_until
 from panel.widgets import Button
 from playwright.sync_api import expect
 
@@ -100,6 +105,41 @@ def test_perspective_offline_table_and_chart(page, perspective_data):
     expect(page.locator("perspective-viewer td", has_text="foo3")).to_have_count(1)
     expect(page.locator("perspective-viewer-charts-y-bar")).to_have_count(1)
     assert _console_errors(msgs) == []
+
+
+def test_perspective_save_cdn(page, assets, tmp_path):
+    """Even static notebook exports load wasm next to the versioned module."""
+    out = tmp_path / "perspective.html"
+    Perspective({"A": [1]}, columns_config={"A": {"fixed": 1}}).save(str(out), resources="cdn")
+    requested = set()
+    blocked = []
+
+    def serve_asset(route):
+        path = urlparse(route.request.url).path.split(f"/v{assets.version}/")[1]
+        requested.add(path)
+        route.fulfill(path=assets.dist / path, headers={"Access-Control-Allow-Origin": "*"})
+
+    def serve_bokeh(route):
+        name = Path(urlparse(route.request.url).path).name.replace(f"-{bokeh.__version__}", "")
+        route.fulfill(path=Path(bokehjsdir()) / "js" / name)
+
+    def block(route):
+        blocked.append(route.request.url)
+        route.abort()
+
+    page.add_init_script("window.__panel_live_notebook__ = false")
+    page.route("https://**", block)
+    page.route(CDN_DIST_PATTERN, serve_local_dist)
+    page.route("https://cdn.bokeh.org/**", serve_bokeh)
+    page.route(f"{assets.cdn}/**", serve_asset)
+    page.goto(out.as_uri())
+    wait_for_viewer(page)
+    assert _view_data(page) == {"A": [1]}
+    assert blocked == []
+    assert requested == {
+        "panel-perspective.bundle.js", "css/themes.css", "wasm/perspective-viewer.wasm",
+        "wasm/perspective-server.wasm", "wasm/perspective-migrate.wasm",
+    }
 
 
 def test_perspective_save_inline_offline(page, perspective_data, tmp_path):

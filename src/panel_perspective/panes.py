@@ -6,24 +6,21 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import functools
-import hashlib
 import inspect
 import json
 import mimetypes
-import os
 import sys
 import typing as t
 from contextlib import nullcontext
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from weakref import WeakKeyDictionary
+from weakref import ReferenceType, WeakKeyDictionary, ref
 
 import bokeh.core.properties as bp
 import numpy as np
 import param
 from bokeh.document.events import ColumnDataChangedEvent
-from bokeh.embed.bundle import extension_dirs
 from bokeh.models import ColumnDataSource
 from panel.config import config
 from panel.custom import JSComponent
@@ -43,6 +40,7 @@ from panel.util.dataframe import (
 )
 
 from .__version import __version__
+from ._bundle import Assets, BundledComponent
 
 if t.TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -67,12 +65,12 @@ BASE_PATH = Path(__file__).parent
 DIST_PATH = BASE_PATH / "dist"
 MODELS_PATH = BASE_PATH / "models"
 
-extension_dirs["panel-perspective"] = DIST_PATH
+ASSETS = Assets("panel-perspective", DIST_PATH, __version__)
 mimetypes.add_type("application/wasm", ".wasm")
 
 _STRETCH_HEIGHT = ("stretch_height", "stretch_both", "scale_height", "scale_both")
 
-_INLINE_WASM_BUNDLES: WeakKeyDictionary[Document, ESMBundle] = WeakKeyDictionary()
+_INLINE_WASM_BUNDLES: WeakKeyDictionary[Document, ReferenceType[ESMBundle]] = WeakKeyDictionary()
 
 
 @functools.cache
@@ -96,9 +94,12 @@ def _shared_wasm_bundle(doc: Document | None) -> ESMBundle | None:
         return None
     if doc is None:
         return ESMBundle(source=payload)
-    shared = _INLINE_WASM_BUNDLES.get(doc)
+    # An attached bundle holds a reference back to its document.
+    cached = _INLINE_WASM_BUNDLES.get(doc)
+    shared = cached() if cached else None
     if shared is None or shared.document not in (None, doc):
-        shared = _INLINE_WASM_BUNDLES[doc] = ESMBundle(source=payload)
+        shared = ESMBundle(source=payload)
+        _INLINE_WASM_BUNDLES[doc] = ref(shared)
     return shared
 
 
@@ -317,7 +318,7 @@ def deconstruct_pandas(data, kwargs=None):
     return data, kwargs
 
 
-class Perspective(JSComponent, Pane, ReactiveData):
+class Perspective(BundledComponent, JSComponent, Pane, ReactiveData):
     """
     The `Perspective` pane provides an interactive visualization component for
     large, real-time datasets built on the Perspective project.
@@ -406,11 +407,11 @@ class Perspective(JSComponent, Pane, ReactiveData):
         default=None, precedence=-1, doc="Shared inline WASM payload for standalone exports."
     )
 
-    _bundle = DIST_PATH / "panel-perspective.bundle.js"
+    _assets = ASSETS
+
+    _bundle = ASSETS.bundle
 
     _esm = MODELS_PATH / "perspective.js"
-
-    _stylesheets = [str(DIST_PATH / "css" / "themes.css")]
 
     _importmap = {
         "imports": {
@@ -459,29 +460,9 @@ class Perspective(JSComponent, Pane, ReactiveData):
         if click_handler:
             self.on_click(click_handler)
 
-    @classmethod
-    def _esm_path(cls, compiled: bool | t.Literal["compiling"] = True) -> os.PathLike | None:
-        # The source imports @perspective-dev ESM packages that only resolve once bundled.
-        return super()._esm_path(compiled or True)
-
-    @classmethod
-    def _render_esm(cls, compiled: bool | t.Literal["compiling"] = True, server: bool = False):
-        esm_path = cls._esm_path(compiled=compiled)
-        if esm_path is None:
-            raise ValueError(f"{cls.__name__}._esm was found empty.")
-        esm_file = Path(esm_path)
-        if compiled != "compiling" and server:
-            esm = ("" if state.rel_path else "./") + cls._component_resource_path(esm_file, compiled)
-            if config.autoreload:
-                esm_hash = hashlib.sha256(str(esm_file.stat().st_mtime).encode("utf-8")).hexdigest()
-            else:
-                esm_hash = hashlib.md5(__version__.encode("utf-8")).hexdigest()
-            return f"{esm}?{esm_hash}"
-        return esm_file.read_text(encoding="utf-8")
-
     @classproperty
-    def _bundle_path(cls) -> os.PathLike | None:
-        return cls._bundle
+    def _stylesheets(cls) -> list[str]:
+        return [cls._assets.url("css/themes.css")]
 
     @property
     def _synced_params(self) -> list[str]:
@@ -693,14 +674,16 @@ class Perspective(JSComponent, Pane, ReactiveData):
             self._schema = schema
         props["data"]._source = ColumnDataSource(data=self._data)
         props["data"]._schema = schema
-        props["data"].esm_constants = {
-            "perspective_version": PERSPECTIVE_VERSION,
-            "npm_cdn": config.npm_cdn,
-        }
         if props.get("bundle") != "url":
             mode = get_resource_mode()
             if mode == "inline" or (config.inline and mode != "cdn"):
                 props["data"]._wasm_bundle = _shared_wasm_bundle(doc)
+            else:
+                # An unpublished bundle runs from a blob URL without sibling files.
+                props["data"].esm_constants = {
+                    "perspective_version": PERSPECTIVE_VERSION,
+                    "npm_cdn": config.npm_cdn,
+                }
         sizing_mode = props.get("sizing_mode") or self.sizing_mode
         if props.get("height") is None and sizing_mode not in _STRETCH_HEIGHT:
             props["height"] = 300 if self.settings else 150

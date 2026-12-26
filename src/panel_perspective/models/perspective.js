@@ -117,21 +117,6 @@ function nestFormats(columns_config) {
   return nested
 }
 
-const WASM_FILES = {
-  viewer: {
-    rel: "./wasm/perspective-viewer.wasm",
-    cdn: (base, ver) => `${base}/@perspective-dev/viewer@${ver}/dist/wasm/perspective-viewer.wasm`,
-  },
-  server: {
-    rel: "./wasm/perspective-server.wasm",
-    cdn: (base, ver) => `${base}/@perspective-dev/server@${ver}/dist/wasm/perspective-server.wasm`,
-  },
-  migrate: {
-    rel: "./wasm/perspective-migrate.wasm",
-    cdn: (base, ver) => `${base}/@perspective-dev/client@${ver}/dist/wasm/perspective-migrate.wasm`,
-  },
-}
-
 function decodeBase64(b64) {
   const bin = atob(b64)
   const bytes = new Uint8Array(bin.length)
@@ -141,27 +126,16 @@ function decodeBase64(b64) {
   return bytes
 }
 
-function makeWasmLoader(key, inlinePayloads, cdnBase, version) {
-  if (inlinePayloads && inlinePayloads[key]) {
-    const b64 = inlinePayloads[key]
-    return () => decodeBase64(b64)
+function makeWasmLoader(key, payloads, constants) {
+  if (payloads) return () => decodeBase64(payloads[key])
+  const path = `wasm/perspective-${key}.wasm`
+  if (/^https?:/i.test(import.meta.url)) {
+    return () => fetch(new URL(path, import.meta.url))
   }
-  const spec = WASM_FILES[key]
-  const cdnUrl = spec.cdn(cdnBase, version)
-  const canUseRelative = /^https?:/i.test(import.meta.url)
-  return async () => {
-    if (canUseRelative && globalThis.__panel_live_notebook__ !== false) {
-      try {
-        const res = await fetch(new URL(spec.rel, import.meta.url))
-        if (res.ok) {
-          return res
-        }
-      } catch {
-        // Fall back to CDN when the local server endpoint is unavailable.
-      }
-    }
-    return fetch(cdnUrl)
-  }
+  // Development builds can embed the script without embedding its wasm.
+  const pkg = key === "migrate" ? "client" : key
+  const {npm_cdn, perspective_version} = constants
+  return () => fetch(`${npm_cdn}/@perspective-dev/${pkg}@${perspective_version}/dist/${path}`)
 }
 
 function ensureThemeProperties() {
@@ -182,16 +156,13 @@ let INIT_PROMISE = null
 function ensureInitialized(model) {
   ensureThemeProperties()
   if (INIT_PROMISE == null) {
-    const constants = model.esm_constants || {}
-    const version = constants.perspective_version || "5.12.0"
-    const cdnBase = constants.npm_cdn || "https://cdn.jsdelivr.net/npm"
     const inlinePayloads = model._wasm_bundle?.source
       ? JSON.parse(model._wasm_bundle.source)
       : null
     INIT_PROMISE = perspective.init({
-      viewer: makeWasmLoader("viewer", inlinePayloads, cdnBase, version),
-      server: makeWasmLoader("server", inlinePayloads, cdnBase, version),
-      migrate: makeWasmLoader("migrate", inlinePayloads, cdnBase, version),
+      viewer: makeWasmLoader("viewer", inlinePayloads, model.esm_constants),
+      server: makeWasmLoader("server", inlinePayloads, model.esm_constants),
+      migrate: makeWasmLoader("migrate", inlinePayloads, model.esm_constants),
     }).catch((err) => {
       INIT_PROMISE = null
       throw err

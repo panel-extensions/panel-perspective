@@ -1,9 +1,13 @@
+import gc
+import weakref
 from importlib.metadata import entry_points
 
 import numpy as np
 import pytest
 from bokeh.document import Document
+from bokeh.document.events import ColumnDataChangedEvent, ColumnsPatchedEvent, ColumnsStreamedEvent
 from panel.io.resources import set_resource_mode
+from panel.io.state import set_curdoc
 from panel.models import ReactiveESM
 
 from panel_perspective import PERSPECTIVE_VERSION, Perspective, PerspectiveClickEvent, Plugin
@@ -265,8 +269,6 @@ def test_perspective_pandas_row_rollover(document, comm, kind, initial, rollover
 
 
 def test_perspective_object_replaces_data_once(document):
-    from bokeh.document.events import ColumnDataChangedEvent
-
     psp = Perspective({"a": [1, 2]})
     model = psp.get_root(document)
     document.add_root(model)
@@ -280,12 +282,6 @@ def test_perspective_object_replaces_data_once(document):
 
 
 def test_perspective_pandas_queued_shrink(server_document):
-    from bokeh.document.events import (
-        ColumnDataChangedEvent, ColumnsStreamedEvent,
-    )
-
-    from panel.io.state import set_curdoc
-
     psp = Perspective(_pandas_frame({"a": [0, 1, 2, 3, 4]}))
     server_document.session_context.session = None
     model = psp.get_root(server_document)
@@ -307,9 +303,6 @@ def test_perspective_pandas_queued_shrink(server_document):
 
 
 def test_perspective_pandas_queued_updates(server_document):
-    from bokeh.document.events import ColumnsPatchedEvent, ColumnsStreamedEvent
-    from panel.io.state import set_curdoc
-
     psp = Perspective(_pandas_frame({"a": [10, 11]}))
     server_document.session_context.session = None
     model = psp.get_root(server_document)
@@ -502,6 +495,17 @@ def test_perspective_inline_wasm_shared_per_document(document, comm):
     with set_resource_mode("cdn"):
         m3 = p1.get_root(Document(), comm)
     assert m3.data._wasm_bundle is None
+
+
+def test_inline_wasm_cache_releases_document():
+    from panel_perspective.panes import _shared_wasm_bundle
+
+    doc = Document()
+    doc.add_root(_shared_wasm_bundle(doc))
+    reference = weakref.ref(doc)
+    del doc
+    gc.collect()
+    assert reference() is None
 
 
 def test_perspective_exports_and_entry_point():
