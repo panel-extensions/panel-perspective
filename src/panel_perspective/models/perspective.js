@@ -174,33 +174,38 @@ function ensureInitialized(model) {
 // Every viewer on the page shares one engine and hosts its own table on it,
 // so a page with many panes does not start a worker and wasm instance apiece.
 let WORKER = null
-let workerUsers = 0
 const teardowns = new WeakMap()
 
-function sharedWorker() {
-  if (WORKER == null) {
-    const worker = perspective.worker()
-    worker.catch(() => { WORKER = null })
-    WORKER = worker
+async function sharedWorker() {
+  WORKER ??= {promise: perspective.worker(), users: 0}
+  const entry = WORKER
+  // Reserve the worker before yielding to a previous viewer's teardown.
+  entry.users++
+  let client
+  try {
+    client = await entry.promise
+  } catch (error) {
+    entry.users--
+    if (WORKER === entry) WORKER = null
+    throw error
   }
-  return WORKER.then((client) => {
-    workerUsers++
-    return client
-  })
-}
-
-function releaseWorker(client) {
-  if (--workerUsers === 0) {
-    WORKER = null
-    client.terminate()
+  return {
+    client,
+    release() {
+      if (--entry.users === 0) {
+        if (WORKER === entry) WORKER = null
+        client.terminate()
+      }
+    },
   }
 }
 
 const STYLES = "__styles__"
 
-export function render({model, data, el}) {
-  // Panel clears lifecycle callbacks before re-rendering into the same element.
-  teardowns.get(el)?.()
+export function render({view, model, data, el}) {
+  // Panel clears remove callbacks on rerender and may replace the container.
+  const owner = view ?? el
+  teardowns.get(owner)?.()
   const listeners = new AbortController()
   const {signal} = listeners
   const container = document.createElement("div")
@@ -229,7 +234,9 @@ export function render({model, data, el}) {
   let restoring = Promise.resolve()
 
   function enqueue(fn) {
-    restoring = restoring.then(() => signal.aborted ? undefined : fn()).catch((e) => console.warn(e))
+    restoring = restoring.then(() => signal.aborted ? undefined : fn()).catch((error) => {
+      if (!signal.aborted) console.warn(error)
+    })
     return restoring
   }
 
@@ -399,9 +406,9 @@ export function render({model, data, el}) {
 
   async function reload() {
     const old = table
-    const next = await worker.table(model._schema)
+    const next = await worker.client.table(model._schema)
     if (signal.aborted) {
-      await next.delete()
+      await next.delete().catch(() => {})
       return
     }
     // During restore either table may be attached. Teardown owns both until
@@ -413,9 +420,9 @@ export function render({model, data, el}) {
       if (!old) {
         const theme = THEMES[model.theme]
         const themes = [theme, ...Object.values(THEMES).filter((t) => t !== theme)]
-        await viewer.resetThemes(themes)
+        await viewer.resetThemes(themes).catch(() => {})
         if (signal.aborted) return
-        await viewer.load(worker)
+        await viewer.load(worker.client)
         if (signal.aborted) return
       }
       const [{migrated, ...resolvedStyles}, name, previous] = await Promise.all([
@@ -426,22 +433,24 @@ export function render({model, data, el}) {
       try {
         await viewer.restore({table: name, ...config, ...resolvedStyles})
       } catch (error) {
-        if (!signal.aborted && previous) await recover(previous)
-        if (!old && !signal.aborted) {
+        if (signal.aborted) return
+        if (previous) await recover(previous)
+        if (!old) {
           console.warn(error)
           teardown()
+          return
         }
-        throw error
+        if (!signal.aborted) throw error
       }
       if (signal.aborted) return
       table = next
       candidate = null
-      await old?.delete()
+      await old?.delete().catch(() => {})
       if (!old && migrated && !signal.aborted) await syncStyles()
     } finally {
       if (candidate === next) {
         candidate = null
-        await next.delete()
+        await next.delete().catch(() => {})
       }
     }
   }
@@ -451,6 +460,7 @@ export function render({model, data, el}) {
       const current = await viewer.save()
       if (!signal.aborted && current.table !== previous.table) await viewer.restore(previous)
     } catch (error) {
+      if (signal.aborted) return
       console.warn(error)
       teardown()
     }
@@ -549,7 +559,7 @@ export function render({model, data, el}) {
   async function teardown() {
     if (signal.aborted) return
     listeners.abort()
-    teardowns.delete(el)
+    teardowns.delete(owner)
     source.properties.data.change.disconnect(setData)
     source.streaming.disconnect(setData)
     source.patching.disconnect(setData)
@@ -557,22 +567,22 @@ export function render({model, data, el}) {
     table = candidate = null
     await viewer.delete?.().catch(() => {})
     await Promise.allSettled(tables.map((item) => item?.delete()))
-    if (worker) releaseWorker(worker)
+    worker?.release()
   }
 
-  teardowns.set(el, teardown)
+  teardowns.set(owner, teardown)
   model.on("remove", teardown)
 
   async function initialize() {
     await ensureInitialized(model)
     await customElements.whenDefined("perspective-viewer")
     if (signal.aborted) return
-    const client = await sharedWorker()
+    const acquired = await sharedWorker()
     if (signal.aborted) {
-      releaseWorker(client)
+      acquired.release()
       return
     }
-    worker = client
+    worker = acquired
     await reload()
     if (signal.aborted) return
     currentConfig = await viewer.save()
