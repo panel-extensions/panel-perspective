@@ -2,7 +2,7 @@
 
 Interactive data grids, pivot tables, and WebGL charts in [Panel](https://panel.holoviz.org/) apps and notebooks, powered by [Perspective](https://perspective-dev.github.io/).
 
-`panel-perspective` is the standalone home of the `Perspective` pane that used to ship with Panel core.
+`panel-perspective` provides the `Perspective` pane as a standalone package. It requires Python 3.12 or later and Panel 1.11 or later.
 
 ![Perspective example](assets/Perspective.webp)
 
@@ -14,14 +14,13 @@ Interactive data grids, pivot tables, and WebGL charts in [Panel](https://panel.
 - 16 built-in themes following `pn.config.theme` by default
 - Efficient incremental data updates with `stream()` and `patch()` backed by a Bokeh `ColumnDataSource`
 - Click callbacks via `on_click()` delivering `PerspectiveClickEvent` objects
-- Ahead-of-time compiled ESM bundle with local static WebAssembly and CSS assets served directly by Panel and Jupyter, plus automatic inline WASM embedding for offline `save(..., resources="inline")` exports
 
 ## Installation
 
-Install via `pip`:
+Install with `pip`. The example below also uses pandas:
 
 ```bash
-pip install panel-perspective
+pip install panel-perspective pandas
 ```
 
 ## Usage
@@ -51,6 +50,17 @@ pane.servable()
 ```
 
 Put the code in `app.py` and serve it with `panel serve app.py`, or run it in a notebook.
+
+## Saving HTML
+
+Panel servers and the Panel Jupyter server extension serve the viewer, themes and WebAssembly files from the installed package. Other notebooks and HTML exports with CDN resources load the files for the installed release from the HoloViz CDN.
+
+```python
+pane.save("table.html", resources="cdn")
+pane.save("offline.html", resources="inline")
+```
+
+Use inline resources to open the file without a network connection. Both exports include the data, but Python callbacks need a running Python session.
 
 The [reference notebook](https://github.com/panel-extensions/panel-perspective/blob/main/examples/reference/Perspective.ipynb) documents every parameter and method of the `Perspective` pane, and the [streaming guide](streaming.md) shows how to stream live updates.
 Code written against `pn.pane.Perspective` mostly needs an import change; see [Migrating from Panel](migration.md).

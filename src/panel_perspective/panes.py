@@ -6,21 +6,21 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import functools
-import hashlib
+import inspect
 import json
 import mimetypes
-import os
 import sys
 import typing as t
+import weakref
+from contextlib import nullcontext
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from weakref import WeakKeyDictionary
 
 import bokeh.core.properties as bp
 import numpy as np
 import param
-from bokeh.embed.bundle import extension_dirs
+from bokeh.document.events import ColumnDataChangedEvent
 from bokeh.models import ColumnDataSource
 from panel.config import config
 from panel.custom import JSComponent
@@ -40,6 +40,7 @@ from panel.util.dataframe import (
 )
 
 from .__version import __version__
+from ._bundle import Assets, BundledComponent
 
 if t.TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -54,7 +55,7 @@ PERSPECTIVE_VERSION = "5.12.0"
 
 DEFAULT_THEME = "pro"
 
-THEMES = [
+THEMES = [  # cleanup: ignore[single-use-constant] Public list of supported themes.
     "blueprint", "botanical", "dracula", "eggplant", "gruvbox", "gruvbox-dark",
     "ledger", "material", "material-dark", "monokai", "nord", "phosphor", "pro",
     "pro-dark", "solarized", "solarized-dark", "vaporwave", "velvet",
@@ -64,12 +65,12 @@ BASE_PATH = Path(__file__).parent
 DIST_PATH = BASE_PATH / "dist"
 MODELS_PATH = BASE_PATH / "models"
 
-extension_dirs["panel-perspective"] = DIST_PATH
+ASSETS = Assets("panel-perspective", DIST_PATH, __version__)
 mimetypes.add_type("application/wasm", ".wasm")
 
 _STRETCH_HEIGHT = ("stretch_height", "stretch_both", "scale_height", "scale_both")
 
-_INLINE_WASM_BUNDLES: WeakKeyDictionary[Document, ESMBundle] = WeakKeyDictionary()
+_INLINE_WASM_BUNDLES: weakref.WeakKeyDictionary[Document, weakref.ReferenceType[ESMBundle]] = weakref.WeakKeyDictionary()
 
 
 @functools.cache
@@ -93,9 +94,12 @@ def _shared_wasm_bundle(doc: Document | None) -> ESMBundle | None:
         return None
     if doc is None:
         return ESMBundle(source=payload)
-    shared = _INLINE_WASM_BUNDLES.get(doc)
+    # An attached bundle holds a reference back to its document.
+    cached = _INLINE_WASM_BUNDLES.get(doc)
+    shared = cached() if cached else None
     if shared is None or shared.document not in (None, doc):
-        shared = _INLINE_WASM_BUNDLES[doc] = ESMBundle(source=payload)
+        shared = ESMBundle(source=payload)
+        _INLINE_WASM_BUNDLES[doc] = weakref.ref(shared)
     return shared
 
 
@@ -124,9 +128,7 @@ class PerspectiveClickEvent:
 
 
 class Plugin(Enum):
-    """The plugins (grids/charts) available in Perspective. Pass these into
-    the `plugin` arg in `Perspective`.
-    """
+    """Viewer plugins. Pass the string value, for example `Plugin.GRID.value`, to `plugin`."""
 
     HYPERGRID = "hypergrid"
     GRID = "datagrid"
@@ -154,18 +156,11 @@ class Plugin(Enum):
 
     @staticmethod
     def options() -> list[str]:
-        """
-        Returns the list of options of the PerspectiveViewer, like Hypergrid, Grid etc.
-
-        Returns
-        -------
-        options: list
-          A list of available options
-        """
+        """Return the accepted values of `Perspective.plugin`."""
         return [c.value for c in Plugin]
 
 
-def deconstruct_pandas(data, kwargs=None):
+def deconstruct_pandas(data, kwargs=None):  # cleanup: ignore[file-order] Keep the pandas adapter next to its pane.
     """
     Given a dataframe, flatten it by resetting the index and memoizing
     the pivots that were applied.
@@ -314,10 +309,9 @@ def deconstruct_pandas(data, kwargs=None):
     return data, kwargs
 
 
-class Perspective(JSComponent, Pane, ReactiveData):
+class Perspective(BundledComponent, JSComponent, Pane, ReactiveData):
     """
-    The `Perspective` pane provides an interactive visualization component for
-    large, real-time datasets built on the Perspective project.
+    Display a pivot table or WebGL chart with the Perspective viewer.
 
     Reference: https://panel-extensions.github.io/panel-perspective/
 
@@ -327,45 +321,45 @@ class Perspective(JSComponent, Pane, ReactiveData):
     """
 
     aggregates = param.Dict(default=None, nested_refs=True, doc="""
-      How to aggregate. For example {"x": "distinct count"}""")
+      Aggregation by column when grouping rows, for example {"x": "distinct count"}.""")
 
     columns: list[str | int] = param.List(default=None, item_type=(str, int), nested_refs=True, doc="""
-      A list of source columns to show as columns. For example ["x", "y"]""")  # type: ignore[assignment]
+      Columns to display, in order. By default the viewer shows all columns.""")  # type: ignore[assignment]
 
     columns_config = param.Dict(default=None, nested_refs=True, doc="""
-      Column configuration allowing specification of formatters, coloring
-      and a variety of other attributes for each column.""")
+      Display options keyed by column name, such as number formats and colors.""")
 
     editable = param.Boolean(default=True, allow_None=True, doc="""
       Whether the cells of the datagrid can be edited. Edits are applied
       to the data in the browser and are not synced back to Python.""")
 
     expressions = param.ClassSelector(class_=(dict, list), default=None, nested_refs=True, doc="""
-      A list of expressions computing new columns from existing columns.
-      For example ['"x"+"index"']""")
+      Expressions for computed columns, as a list or a mapping from names to
+      expressions, for example {"total": '"x" + "y"'}.""")
 
     split_by: list[str | int] = param.List(default=None, item_type=(str, int), nested_refs=True, doc="""
-      A list of source columns to pivot by. For example ["x", "y"]""")  # type: ignore[assignment]
+      Columns whose distinct values form column groups in the pivot table.""")  # type: ignore[assignment]
 
     filters: list[tuple[str | int, str, t.Any] | list[t.Any]] | None = param.List(
         default=None, item_type=(tuple, list), nested_refs=True, doc="""
-      How to filter. For example [["x", "<", 3],["y", "contains", "abc"]]""")  # type: ignore[assignment]
+      Row filters, for example [["x", "<", 3], ["y", "contains", "abc"]].""")  # type: ignore[assignment]
 
     min_width = param.Integer(default=420, bounds=(0, None), allow_None=True, doc="""
         Minimal width of the component (in pixels) if width is adjustable.""")
 
     object = param.Parameter(doc="""
-      The plot data declared as a dictionary of arrays or a DataFrame.""")
+      Data to display: a dictionary of lists or arrays, a pandas or Polars
+      DataFrame, or a PyArrow Table.""")
 
     group_by: list[str | int] = param.List(default=None, item_type=(str, int), doc="""
-      A list of source columns to group by. For example ["x", "y"]""")  # type: ignore[assignment]
+      Columns to group rows by, from the outermost to the innermost group.""")  # type: ignore[assignment]
 
     selectable = param.Boolean(default=True, allow_None=True, doc="""
-      Whether rows of the datagrid can be selected, when it is not editable.""")
+      Whether rows can be selected when the datagrid is not editable.""")
 
     sort: list[str | int | tuple[str, SortLiteral] | list[str]] | None = param.List(
         default=None, item_type=(str, int, tuple, list), doc="""
-      How to sort. For example [["x","desc"]]""")  # type: ignore[assignment]
+      Sort order by column, for example [["x", "desc"]].""")  # type: ignore[assignment]
 
     plugin: t.Literal[
         "hypergrid", "datagrid", "d3_y_bar", "d3_x_bar", "d3_xy_line", "d3_y_line",
@@ -373,10 +367,10 @@ class Perspective(JSComponent, Pane, ReactiveData):
         "d3_heatmap", "d3_candlestick", "d3_ohlc", "box", "density",
         "map_scatter", "map_line", "map_density",
     ] = param.Selector(default=Plugin.GRID.value, objects=Plugin.options(), doc="""
-      The name of a plugin to display the data. For example hypergrid or d3_xy_scatter.""")  # type: ignore[assignment]
+      Viewer plugin, for example "datagrid" or "d3_xy_scatter".""")  # type: ignore[assignment]
 
     plugin_config = param.Dict(default={}, nested_refs=True, doc="""
-      Configuration for the PerspectiveViewerPlugin.""")
+      Options for the current plugin, such as "scroll_lock" for the datagrid.""")
 
     settings = param.Boolean(default=True, doc="""
       Whether to show the settings menu.""")
@@ -386,9 +380,8 @@ class Perspective(JSComponent, Pane, ReactiveData):
         "ledger", "material", "material-dark", "monokai", "nord", "phosphor", "pro",
         "pro-dark", "solarized", "solarized-dark", "vaporwave", "velvet",
     ] = param.Selector(default=DEFAULT_THEME, objects=THEMES, doc="""
-      The style of the PerspectiveViewer. For example pro-dark. If not
-      provided it follows pn.config.theme, as specified in the
-      Perspective.THEME_CONFIGURATION dictionary.""")  # type: ignore[assignment]
+      Viewer theme. Defaults to "pro-dark" when pn.config.theme is "dark"
+      and "pro" otherwise.""")  # type: ignore[assignment]
 
     title = param.String(default=None, doc="""
       Title for the Perspective viewer.""")
@@ -403,11 +396,11 @@ class Perspective(JSComponent, Pane, ReactiveData):
         default=None, precedence=-1, doc="Shared inline WASM payload for standalone exports."
     )
 
-    _bundle = DIST_PATH / "panel-perspective.bundle.js"
+    _assets = ASSETS
+
+    _bundle = ASSETS.bundle
 
     _esm = MODELS_PATH / "perspective.js"
-
-    _stylesheets = [str(DIST_PATH / "css" / "themes.css")]
 
     _importmap = {
         "imports": {
@@ -427,6 +420,7 @@ class Perspective(JSComponent, Pane, ReactiveData):
         "selection": None,
     }
 
+    # The source and schema are updated together by _sync_cds, never by Pane.
     _rerender_params: t.ClassVar[list[str]] = []
 
     _updates: t.ClassVar[bool] = True
@@ -455,29 +449,9 @@ class Perspective(JSComponent, Pane, ReactiveData):
         if click_handler:
             self.on_click(click_handler)
 
-    @classmethod
-    def _esm_path(cls, compiled: bool | t.Literal["compiling"] = True) -> os.PathLike | None:
-        # The source imports @perspective-dev ESM packages that only resolve once bundled.
-        return super()._esm_path(compiled or True)
-
-    @classmethod
-    def _render_esm(cls, compiled: bool | t.Literal["compiling"] = True, server: bool = False):
-        esm_path = cls._esm_path(compiled=compiled)
-        if esm_path is None:
-            raise ValueError(f"{cls.__name__}._esm was found empty.")
-        esm_file = Path(esm_path)
-        if compiled != "compiling" and server:
-            esm = ("" if state.rel_path else "./") + cls._component_resource_path(esm_file, compiled)
-            if config.autoreload:
-                esm_hash = hashlib.sha256(str(esm_file.stat().st_mtime).encode("utf-8")).hexdigest()
-            else:
-                esm_hash = hashlib.md5(__version__.encode("utf-8")).hexdigest()
-            return f"{esm}?{esm_hash}"
-        return esm_file.read_text(encoding="utf-8")
-
     @classproperty
-    def _bundle_path(cls) -> os.PathLike | None:
-        return cls._bundle
+    def _stylesheets(cls) -> list[str]:
+        return [cls._assets.url("css/themes.css")]
 
     @property
     def _synced_params(self) -> list[str]:
@@ -589,11 +563,7 @@ class Perspective(JSComponent, Pane, ReactiveData):
             doc = m.document
             # Update source data before _schema inside a single document hold so
             # the frontend reloads with the new data already in place.
-            if schema_changed and doc is not None:
-                with hold(doc):
-                    self._apply_update(named_events, msg, m.data._source, ref)
-                    self._apply_update(named_events, {"_schema": schema}, m, ref)
-            else:
+            with hold(doc) if schema_changed and doc is not None else nullcontext():
                 self._apply_update(named_events, msg, m.data._source, ref)
                 if schema_changed:
                     self._apply_update(named_events, {"_schema": schema}, m, ref)
@@ -608,20 +578,19 @@ class Perspective(JSComponent, Pane, ReactiveData):
         for ref, (m, _) in self._models.copy().items():
             self._apply_update(named_events, msg, m.data._source.selected, ref)
 
-    @updating
-    def _stream(self, stream, rollover: int | None = None) -> None:
-        self._processed, self._data = self._get_data()
-        super()._stream(stream, rollover)
+    if "data" not in inspect.signature(ReactiveData._apply_stream).parameters:
+        # Panel 1.11 does not pass the column snapshot to queued stream callbacks.
+        @updating
+        def _stream(self, stream, rollover: int | None = None) -> None:
+            self._processed, self._data = self._get_data()
+            super()._stream((stream, self._data), rollover)
 
-    def stream(
-        self,
-        stream_value,
-        rollover: int | None = None,
-        reset_index: bool = True,
-    ) -> None:
-        # Handle dict-to-DataFrame rollover forwarding and empty pandas DataFrames
-        # consistently across Panel 1.6.2+ and newer releases.
-        if not is_indexless(self._processed) and not isinstance(self._processed, dict) and "pandas" in sys.modules:
+        def stream(self, stream_value, rollover: int | None = None, reset_index: bool = True) -> None:
+            """Append rows, optionally keeping only the latest `rollover` rows."""
+            # Use the DataFrame path for rows too: 1.11 drops rollover for dicts
+            # and Series, and loses the index name when resetting a DataFrame.
+            if isinstance(self._processed, dict) or is_indexless(self._processed) or "pandas" not in sys.modules:
+                return super().stream(stream_value, rollover=rollover, reset_index=reset_index)
             import pandas as pd
 
             if isinstance(stream_value, dict):
@@ -629,42 +598,49 @@ class Perspective(JSComponent, Pane, ReactiveData):
                     stream_value = pd.DataFrame(stream_value)
                 except ValueError:
                     stream_value = pd.Series(stream_value)
-            if isinstance(self._processed, pd.DataFrame) and len(self._processed) == 0:
-                if isinstance(stream_value, pd.DataFrame):
-                    if reset_index:
-                        stream_value = stream_value.reset_index(drop=True)
-                    combined = pd.concat([self._processed, stream_value])
-                    if rollover is not None:
-                        combined = combined.iloc[-rollover:]
-                    with param.discard_events(self):
-                        self._update_data(combined)
-                    try:
-                        self._updating = True
-                        self.param.trigger(self._data_params[0])
-                    finally:
-                        self._updating = False
-                    self._stream(stream_value, rollover)
-                    return
-                elif isinstance(stream_value, pd.Series):
-                    self._processed.loc[0] = stream_value
-                    with param.discard_events(self):
-                        self._update_data(self._processed)
-                    self._stream(self._processed.iloc[-1:], rollover)
-                    return
-        super().stream(stream_value, rollover=rollover, reset_index=reset_index)
+            if isinstance(stream_value, pd.Series):
+                stream_value = pd.DataFrame([stream_value], columns=self._processed.columns)
+                reset_index = True
+            if reset_index and isinstance(stream_value, pd.DataFrame):
+                index = self._processed.index
+                start = index.max() + 1 if len(index) else 0
+                stream_value = stream_value.reset_index(drop=True)
+                stream_value.index = pd.RangeIndex(start, start + len(stream_value), name=index.name)
+                reset_index = False
+            super().stream(stream_value, rollover=rollover, reset_index=reset_index)
 
-    def _apply_stream(self, ref: str, model: t.Any, stream, rollover: int | None) -> None:
+    def _apply_stream(self, ref: str, model: t.Any, stream, rollover: int | None, data=None) -> None:
+        if data is None:  # Panel 1.11
+            stream, data = stream
+        source = model.data._source
+        if rollover is not None and len(next(iter(source.data.values()), ())) > rollover:
+            # BokehJS can retain stale rows when the window shrinks. Hold a
+            # snapshot so a later stream cannot change this event's payload.
+            hint = ColumnDataChangedEvent(source.document, source, "data", data=data)
+            old = dict(source.data)
+            dict.update(source.data, data)
+            source.trigger("data", old, source.data, hint=hint)
+            return
         self._changing[ref] = ["data"]
         try:
-            model.data._source.stream(stream, rollover)
+            source.stream(stream, rollover)
         finally:
             del self._changing[ref]
-        # Bokeh concatenates onto its own copy of each column, share ours instead
-        if self._data is not None:
-            dict.update(model.data._source.data, self._data)
+        # Share the pane's columns instead of Bokeh's concatenated copies.
+        dict.update(source.data, data)
 
     def _apply_patch(self, ref: str, model: t.Any, patch) -> None:
         data = model.data._source.data
+        # Bokeh 3.11 requires one value per row in a slice patch.
+        patch = {
+            col: [
+                (index, [value] * len(range(*index.indices(len(data[col])))))
+                if isinstance(index, slice) and (isinstance(value, (str, bytes)) or not hasattr(value, "__len__"))
+                else (index, value)
+                for index, value in patches
+            ]
+            for col, patches in patch.items()
+        }
         # Bokeh patches in place, which must not write into the shared columns
         dict.update(data, {col: np.array(data[col]) for col in patch})
         self._changing[ref] = ["data"]
@@ -698,14 +674,16 @@ class Perspective(JSComponent, Pane, ReactiveData):
             self._schema = schema
         props["data"]._source = ColumnDataSource(data=self._data)
         props["data"]._schema = schema
-        props["data"].esm_constants = {
-            "perspective_version": PERSPECTIVE_VERSION,
-            "npm_cdn": config.npm_cdn,
-        }
         if props.get("bundle") != "url":
             mode = get_resource_mode()
             if mode == "inline" or (config.inline and mode != "cdn"):
                 props["data"]._wasm_bundle = _shared_wasm_bundle(doc)
+            else:
+                # An unpublished bundle runs from a blob URL without sibling files.
+                props["data"].esm_constants = {
+                    "perspective_version": PERSPECTIVE_VERSION,
+                    "npm_cdn": config.npm_cdn,
+                }
         sizing_mode = props.get("sizing_mode") or self.sizing_mode
         if props.get("height") is None and sizing_mode not in _STRETCH_HEIGHT:
             props["height"] = 300 if self.settings else 150
@@ -755,13 +733,6 @@ class Perspective(JSComponent, Pane, ReactiveData):
         if params.get("aggregates"):
             params["aggregates"] = {self._as_digit(col): agg for col, agg in params["aggregates"].items()}
         return params
-
-    def _update_pane(self, *events) -> None:
-        if not self._sent_by_stream(events):
-            super()._update_pane(*events)
-
-    def _update(self, ref: str | None = None, model: Model | None = None) -> None:
-        pass
 
     def _handle_msg(self, data: t.Any) -> None:
         if isinstance(data, dict) and data.get("type") == "click":

@@ -117,21 +117,6 @@ function nestFormats(columns_config) {
   return nested
 }
 
-const WASM_FILES = {
-  viewer: {
-    rel: "./wasm/perspective-viewer.wasm",
-    cdn: (base, ver) => `${base}/@perspective-dev/viewer@${ver}/dist/wasm/perspective-viewer.wasm`,
-  },
-  server: {
-    rel: "./wasm/perspective-server.wasm",
-    cdn: (base, ver) => `${base}/@perspective-dev/server@${ver}/dist/wasm/perspective-server.wasm`,
-  },
-  migrate: {
-    rel: "./wasm/perspective-migrate.wasm",
-    cdn: (base, ver) => `${base}/@perspective-dev/client@${ver}/dist/wasm/perspective-migrate.wasm`,
-  },
-}
-
 function decodeBase64(b64) {
   const bin = atob(b64)
   const bytes = new Uint8Array(bin.length)
@@ -141,27 +126,16 @@ function decodeBase64(b64) {
   return bytes
 }
 
-function makeWasmLoader(key, inlinePayloads, cdnBase, version) {
-  if (inlinePayloads && inlinePayloads[key]) {
-    const b64 = inlinePayloads[key]
-    return () => decodeBase64(b64)
+function makeWasmLoader(key, payloads, constants) {
+  if (payloads) return () => decodeBase64(payloads[key])
+  const path = `wasm/perspective-${key}.wasm`
+  if (/^https?:/i.test(import.meta.url)) {
+    return () => fetch(new URL(path, import.meta.url))
   }
-  const spec = WASM_FILES[key]
-  const cdnUrl = spec.cdn(cdnBase, version)
-  const canUseRelative = /^https?:/i.test(import.meta.url)
-  return async () => {
-    if (canUseRelative && globalThis.__panel_live_notebook__ !== false) {
-      try {
-        const res = await fetch(new URL(spec.rel, import.meta.url))
-        if (res.ok) {
-          return res
-        }
-      } catch {
-        // Fall back to CDN when the local server endpoint is unavailable.
-      }
-    }
-    return fetch(cdnUrl)
-  }
+  // Development builds can embed the script without embedding its wasm.
+  const pkg = key === "migrate" ? "client" : key
+  const {npm_cdn, perspective_version} = constants
+  return () => fetch(`${npm_cdn}/@perspective-dev/${pkg}@${perspective_version}/dist/${path}`)
 }
 
 function ensureThemeProperties() {
@@ -182,16 +156,13 @@ let INIT_PROMISE = null
 function ensureInitialized(model) {
   ensureThemeProperties()
   if (INIT_PROMISE == null) {
-    const constants = model.esm_constants || {}
-    const version = constants.perspective_version || "5.12.0"
-    const cdnBase = constants.npm_cdn || "https://cdn.jsdelivr.net/npm"
     const inlinePayloads = model._wasm_bundle?.source
       ? JSON.parse(model._wasm_bundle.source)
       : null
     INIT_PROMISE = perspective.init({
-      viewer: makeWasmLoader("viewer", inlinePayloads, cdnBase, version),
-      server: makeWasmLoader("server", inlinePayloads, cdnBase, version),
-      migrate: makeWasmLoader("migrate", inlinePayloads, cdnBase, version),
+      viewer: makeWasmLoader("viewer", inlinePayloads, model.esm_constants),
+      server: makeWasmLoader("server", inlinePayloads, model.esm_constants),
+      migrate: makeWasmLoader("migrate", inlinePayloads, model.esm_constants),
     }).catch((err) => {
       INIT_PROMISE = null
       throw err
@@ -203,19 +174,40 @@ function ensureInitialized(model) {
 // Every viewer on the page shares one engine and hosts its own table on it,
 // so a page with many panes does not start a worker and wasm instance apiece.
 let WORKER = null
+const teardowns = new WeakMap()
 
-function sharedWorker() {
-  if (WORKER == null) {
-    const worker = perspective.worker()
-    worker.catch(() => { WORKER = null })
-    WORKER = worker
+async function sharedWorker() {
+  WORKER ??= {promise: perspective.worker(), users: 0}
+  const entry = WORKER
+  // Reserve the worker before yielding to a previous viewer's teardown.
+  entry.users++
+  let client
+  try {
+    client = await entry.promise
+  } catch (error) {
+    entry.users--
+    if (WORKER === entry) WORKER = null
+    throw error
   }
-  return WORKER
+  return {
+    client,
+    release() {
+      if (--entry.users === 0) {
+        if (WORKER === entry) WORKER = null
+        client.terminate()
+      }
+    },
+  }
 }
 
 const STYLES = "__styles__"
 
-export function render({model, data, el}) {
+export function render({view, model, data, el}) {
+  // Panel clears remove callbacks on rerender and may replace the container.
+  const owner = view ?? el
+  teardowns.get(owner)?.()
+  const listeners = new AbortController()
+  const {signal} = listeners
   const container = document.createElement("div")
   container.className = "pnx-perspective-viewer"
   container.style.width = "100%"
@@ -223,17 +215,15 @@ export function render({model, data, el}) {
   container.style.zIndex = "0"
   el.append(container)
 
-  const viewerEl = document.createElement("perspective-viewer")
-  viewerEl.style.height = "100%"
-  viewerEl.style.width = "100%"
-  container.append(viewerEl)
+  const viewer = document.createElement("perspective-viewer")
+  viewer.style.height = "100%"
+  viewer.style.width = "100%"
+  container.append(viewer)
 
-  let perspectiveElement = viewerEl
   let table = null
+  let candidate = null
   let worker = null
   let updating = false
-  let configListener = null
-  let clickListener = null
   let currentConfig = null
   let currentPlugin = null
   let loaded = false
@@ -244,7 +234,9 @@ export function render({model, data, el}) {
   let restoring = Promise.resolve()
 
   function enqueue(fn) {
-    restoring = restoring.then(fn).catch((e) => console.warn(e))
+    restoring = restoring.then(() => signal.aborted ? undefined : fn()).catch((error) => {
+      if (!signal.aborted) console.warn(error)
+    })
     return restoring
   }
 
@@ -307,10 +299,8 @@ export function render({model, data, el}) {
 
   // Reflects an upgraded plugin and column config back onto the model.
   async function syncStyles() {
-    if (perspectiveElement == null) {
-      return
-    }
-    const {plugin_config, columns_config} = await perspectiveElement.save()
+    const {plugin_config, columns_config} = await viewer.save()
+    if (signal.aborted) return
     updating = true
     try {
       data.setv({plugin_config, columns_config})
@@ -364,17 +354,16 @@ export function render({model, data, el}) {
         const next = pending
         pending = null
         void enqueue(async () => {
-          if (perspectiveElement == null) {
-            return
-          }
           let migrated = false
           if (STYLES in next) {
             delete next[STYLES]
             const resolved = await styles()
+            if (signal.aborted) return
             migrated = resolved.migrated
             // The viewer merges columns_config by column, an empty config
             // clears the columns that were dropped.
-            const {columns_config} = await perspectiveElement.save()
+            const {columns_config} = await viewer.save()
+            if (signal.aborted) return
             for (const col of Object.keys(columns_config ?? {})) {
               if (!(col in resolved.columns_config)) {
                 resolved.columns_config[col] = {}
@@ -383,11 +372,8 @@ export function render({model, data, el}) {
             next.plugin_config = resolved.plugin_config
             next.columns_config = resolved.columns_config
           }
-          if (perspectiveElement == null) {
-            return
-          }
-          await perspectiveElement.restore(next)
-          if (migrated) {
+          await viewer.restore(next)
+          if (migrated && !signal.aborted) {
             await syncStyles()
           }
         })
@@ -419,53 +405,71 @@ export function render({model, data, el}) {
   }
 
   async function reload() {
-    // The view may be torn down, by a re-render or its removal, while the
-    // new table is created; teardown() then only deletes the table it holds,
-    // so the new one has to be deleted here or it leaks in the shared worker.
-    const viewer = perspectiveElement
-    if (viewer == null || worker == null) {
+    const old = table
+    const next = await worker.client.table(model._schema)
+    if (signal.aborted) {
+      await next.delete().catch(() => {})
       return
     }
-    const newTable = await worker.table(model._schema)
-    const stale = async () => {
-      if (viewer === perspectiveElement) {
-        return false
-      }
-      await newTable.delete().catch(() => {})
-      return true
-    }
-    if (await stale()) {
-      return
-    }
-    await newTable.update(getData())
-    if (await stale()) {
-      return
-    }
-    // From here on teardown() deletes the new table and the old one is
-    // deleted below, whether or not the viewer survives the restore.
-    const oldTable = table
-    table = newTable
+    // During restore either table may be attached. Teardown owns both until
+    // the viewer has detached, otherwise the worker refuses to delete them.
+    candidate = next
     try {
-      const {migrated: _, ...resolvedStyles} = await styles()
-      const name = await newTable.get_name()
-      if (viewer === perspectiveElement) {
-        await viewer.restore({table: name, ...validConfig(), ...resolvedStyles})
+      await next.update(getData())
+      if (signal.aborted) return
+      if (!old) {
+        const theme = THEMES[model.theme]
+        const themes = [theme, ...Object.values(THEMES).filter((t) => t !== theme)]
+        await viewer.resetThemes(themes).catch(() => {})
+        if (signal.aborted) return
+        await viewer.load(worker.client)
+        if (signal.aborted) return
       }
-    } catch (e) {
-      if (viewer === perspectiveElement) {
-        throw e
+      const [{migrated, ...resolvedStyles}, name, previous] = await Promise.all([
+        styles(), next.get_name(), old ? viewer.save() : null,
+      ])
+      if (signal.aborted) return
+      const config = old ? validConfig() : viewerConfig()
+      try {
+        await viewer.restore({table: name, ...config, ...resolvedStyles})
+      } catch (error) {
+        if (signal.aborted) return
+        if (previous) await recover(previous)
+        if (!old) {
+          console.warn(error)
+          teardown()
+          return
+        }
+        if (!signal.aborted) throw error
+      }
+      if (signal.aborted) return
+      table = next
+      candidate = null
+      await old?.delete().catch(() => {})
+      if (!old && migrated && !signal.aborted) await syncStyles()
+    } finally {
+      if (candidate === next) {
+        candidate = null
+        await next.delete().catch(() => {})
       }
     }
-    await oldTable?.delete().catch(() => {})
+  }
+
+  async function recover(previous) {
+    try {
+      const current = await viewer.save()
+      if (!signal.aborted && current.table !== previous.table) await viewer.restore(previous)
+    } catch (error) {
+      if (signal.aborted) return
+      console.warn(error)
+      teardown()
+    }
   }
 
   function syncConfig() {
-    if (updating || perspectiveElement == null) {
-      return true
-    }
-    const viewer = perspectiveElement
+    if (updating || signal.aborted) return
     viewer.save().then((config) => {
-      if (viewer !== perspectiveElement) {
+      if (signal.aborted) {
         return
       }
       if (config.plugin !== currentPlugin) {
@@ -514,8 +518,7 @@ export function render({model, data, el}) {
       } finally {
         updating = false
       }
-    }).catch(() => {})
-    return true
+    }).catch((error) => { if (!signal.aborted) console.warn(error) })
   }
 
   const restore = (update) => () => {
@@ -549,107 +552,47 @@ export function render({model, data, el}) {
   model.on(["plugin_config", "columns_config", "selectable", "editable"], restore(() => ({[STYLES]: true})))
 
   const source = model._source
-  const onData = () => setData()
-  const onStream = () => {
-    if (loaded) {
-      replace()
-    } else {
-      missed.data = true
-    }
-  }
-  const onPatch = () => {
-    if (loaded) {
-      replace()
-    } else {
-      missed.data = true
-    }
-  }
-  if (source) {
-    source.properties.data.change.connect(onData)
-    source.streaming.connect(onStream)
-    source.patching.connect(onPatch)
+  source.properties.data.change.connect(setData)
+  source.streaming.connect(setData)
+  source.patching.connect(setData)
+
+  async function teardown() {
+    if (signal.aborted) return
+    listeners.abort()
+    teardowns.delete(owner)
+    source.properties.data.change.disconnect(setData)
+    source.streaming.disconnect(setData)
+    source.patching.disconnect(setData)
+    const tables = [table, candidate]
+    table = candidate = null
+    await viewer.delete?.().catch(() => {})
+    await Promise.allSettled(tables.map((item) => item?.delete()))
+    worker?.release()
   }
 
-  // Leaking a viewer without calling delete() leaks its wasm memory.
-  function teardown() {
-    const viewer = perspectiveElement
-    const currentTable = table
-    loaded = false
-    missed = {data: false, schema: false, config: {}}
-    perspectiveElement = null
-    table = null
-    if (source) {
-      source.properties.data.change.disconnect(onData)
-      source.streaming.disconnect(onStream)
-      source.patching.disconnect(onPatch)
-    }
-    if (viewer != null) {
-      if (configListener != null) {
-        viewer.removeEventListener("perspective-config-update", configListener)
-      }
-      if (clickListener != null) {
-        viewer.removeEventListener("perspective-click", clickListener)
-      }
-      if (typeof viewer.delete === "function") {
-        viewer.delete().catch(() => {}).then(() => currentTable?.delete()).catch(() => {})
-      } else {
-        currentTable?.delete().catch(() => {})
-      }
-    }
-    configListener = null
-    clickListener = null
-  }
-
+  teardowns.set(owner, teardown)
   model.on("remove", teardown)
 
-  async function initialize(viewer) {
+  async function initialize() {
     await ensureInitialized(model)
     await customElements.whenDefined("perspective-viewer")
-    if (viewer !== perspectiveElement) {
+    if (signal.aborted) return
+    const acquired = await sharedWorker()
+    if (signal.aborted) {
+      acquired.release()
       return
     }
-    worker = await sharedWorker()
-    if (viewer !== perspectiveElement) {
-      return
-    }
-    const newTable = await worker.table(model._schema)
-    if (viewer !== perspectiveElement) {
-      await newTable.delete().catch(() => {})
-      return
-    }
-    await newTable.update(getData())
-    if (viewer !== perspectiveElement) {
-      await newTable.delete().catch(() => {})
-      return
-    }
-    table = newTable
-
-    const theme = THEMES[model.theme]
-    const themes = [theme, ...Object.values(THEMES).filter((t) => t !== theme)]
-    await viewer.resetThemes(themes).catch(() => {})
-
-    await viewer.load(worker)
-    try {
-      const {migrated, ...resolvedStyles} = await styles()
-      await viewer.restore({table: await newTable.get_name(), ...viewerConfig(), ...resolvedStyles})
-      if (migrated) {
-        await syncStyles()
-      }
-    } catch (e) {
-      console.warn(e)
-    }
-    if (viewer !== perspectiveElement) {
-      return
-    }
+    worker = acquired
+    await reload()
+    if (signal.aborted) return
     currentConfig = await viewer.save()
+    if (signal.aborted) return
     currentPlugin = currentConfig.plugin
-    configListener = () => syncConfig()
-    clickListener = (event) => {
+    viewer.addEventListener("perspective-config-update", syncConfig, {signal})
+    viewer.addEventListener("perspective-click", (event) => {
       const {config, column_names, row} = event.detail
       model.send_msg({type: "click", config, column_names, row})
-    }
-    viewer.addEventListener("perspective-config-update", configListener)
-    viewer.addEventListener("perspective-click", clickListener)
+    }, {signal})
     loaded = true
     const caught = missed
     missed = {data: false, schema: false, config: {}}
@@ -663,9 +606,10 @@ export function render({model, data, el}) {
     }
   }
 
-  initialize(viewerEl).catch((e) => {
-    if (viewerEl === perspectiveElement) {
+  initialize().catch((e) => {
+    if (!signal.aborted) {
       console.error(e)
+      teardown()
     }
   })
 }

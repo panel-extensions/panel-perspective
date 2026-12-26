@@ -1,9 +1,13 @@
+import gc
+import weakref
 from importlib.metadata import entry_points
 
 import numpy as np
 import pytest
 from bokeh.document import Document
+from bokeh.document.events import ColumnDataChangedEvent, ColumnsPatchedEvent, ColumnsStreamedEvent
 from panel.io.resources import set_resource_mode
+from panel.io.state import set_curdoc
 from panel.models import ReactiveESM
 
 from panel_perspective import PERSPECTIVE_VERSION, Perspective, PerspectiveClickEvent, Plugin
@@ -240,10 +244,65 @@ def test_perspective_pandas_patch_does_not_write_streamed_columns(document, comm
     assert list(psp.object["a"]) == [1, 20, 3]
 
 
-def test_perspective_pandas_queued_updates(server_document):
-    from bokeh.document.events import ColumnsPatchedEvent, ColumnsStreamedEvent
-    from panel.io.state import set_curdoc
+@pytest.mark.parametrize("kind", ["scalar", "series", "columns"])
+@pytest.mark.parametrize("initial, rollover", [([], 1), ([1, 2], 1), ([1, 2], 2)])
+def test_perspective_pandas_row_rollover(document, comm, kind, initial, rollover):
+    pd = pytest.importorskip("pandas")
+    frame = pd.DataFrame({"a": initial}, index=pd.Index(initial, name="row", dtype="int64"), dtype="int64")
+    psp = Perspective(frame)
+    models = [psp.get_root(document, comm) for _ in range(2)]
+    row = {"scalar": {"a": 3}, "series": pd.Series({"a": 3}), "columns": {"a": [3]}}
 
+    psp.stream(row[kind], rollover=rollover)
+
+    models.append(psp.get_root(document, comm))
+    expected = (initial + [3])[-rollover:]
+    index = expected.copy() if initial else [0]
+    assert list(psp.object["a"]) == expected
+    assert list(psp.object.index) == index
+    psp.patch({"a": [(0, 10)]})
+    expected[0] = 10
+    assert list(psp.object["a"]) == expected
+    for model in models:
+        assert list(model.data._source.data["row"]) == index
+        assert list(model.data._source.data["a"]) == expected
+
+
+def test_perspective_object_replaces_data_once(document):
+    psp = Perspective({"a": [1, 2]})
+    model = psp.get_root(document)
+    document.add_root(model)
+    events = []
+    document.on_change(events.append)
+
+    psp.object = {"a": [3]}
+
+    assert model.data._source.data == {"a": [3]}
+    assert len([e for e in events if isinstance(e, ColumnDataChangedEvent)]) == 1
+
+
+def test_perspective_pandas_queued_shrink(server_document):
+    psp = Perspective(_pandas_frame({"a": [0, 1, 2, 3, 4]}))
+    server_document.session_context.session = None
+    model = psp.get_root(server_document)
+    server_document.add_root(model)
+    events = []
+    server_document.on_change(events.append)
+    with set_curdoc(Document()):
+        psp.stream({"a": [5]}, rollover=3)
+        psp.stream({"a": [6]}, rollover=3)
+    callback, = server_document.session_callbacks
+    callback.callback()
+
+    replace, stream = [e for e in events if isinstance(e, (ColumnDataChangedEvent, ColumnsStreamedEvent))]
+    assert isinstance(replace, ColumnDataChangedEvent)
+    assert list(replace.data["a"]) == [3, 4, 5]
+    assert isinstance(stream, ColumnsStreamedEvent)
+    assert list(stream.data["a"]) == [6]
+    assert list(model.data._source.data["a"]) == [4, 5, 6]
+
+
+def test_perspective_pandas_queued_updates(server_document):
     psp = Perspective(_pandas_frame({"a": [10, 11]}))
     server_document.session_context.session = None
     model = psp.get_root(server_document)
@@ -304,12 +363,18 @@ def test_perspective_pandas_patch_dict(document, comm):
     assert list(model.data._source.data["b"]) == ["x", "Y", "z"]
 
 
-def test_perspective_patch_slice_scalar(document, comm):
+def test_perspective_patch_slice_scalar(document):
     pd = pytest.importorskip("pandas")
     psp = Perspective(pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]}))
-    model = psp.get_root(document, comm)
+    model = psp.get_root(document)
+    document.add_root(model)
+    events = []
+    document.on_change(events.append)
 
     psp.patch({"b": [(slice(0, 2), "w")]})
+
+    event, = (e for e in events if isinstance(e, ColumnsPatchedEvent))
+    assert event.patches == {"b": [(slice(0, 2), ["w", "w"])]}
 
     assert psp.object["b"].tolist() == ["w", "w", "z"]
     assert list(model.data._source.data["b"]) == ["w", "w", "z"]
@@ -436,6 +501,17 @@ def test_perspective_inline_wasm_shared_per_document(document, comm):
     with set_resource_mode("cdn"):
         m3 = p1.get_root(Document(), comm)
     assert m3.data._wasm_bundle is None
+
+
+def test_inline_wasm_cache_releases_document():
+    from panel_perspective.panes import _shared_wasm_bundle
+
+    doc = Document()
+    doc.add_root(_shared_wasm_bundle(doc))
+    reference = weakref.ref(doc)
+    del doc
+    gc.collect()
+    assert reference() is None
 
 
 def test_perspective_exports_and_entry_point():

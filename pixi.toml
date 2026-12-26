@@ -10,7 +10,7 @@ compile-dev = { cmd = "python hatch_build.py --build-dir build --watch", env = {
 
 [dependencies]
 python = ">=3.12"
-panel = ">=1.11.0"
+panel = ">=1.11"
 numpy = "*"
 packaging = "*"
 watchfiles = "*"
@@ -42,10 +42,12 @@ lint = { features = ["lint"], no-default-feature = true }
 # =============================================
 
 [feature.test.dependencies]
-pytest = ">=6"
+pytest = ">=7"
+python-build = "*"
 pytest-asyncio = "*"
 pytest-cov = "*"
 pytest-rerunfailures = "*"
+pytest-timeout = "*"
 pytest-xdist = "*"
 mypy = "*"
 # panel.tests.conftest imports pandas, which panel does not require.

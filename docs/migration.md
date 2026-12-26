@@ -1,6 +1,6 @@
 # Migrating from Panel
 
-Panel used to include the `Perspective` pane as `pn.pane.Perspective`. It now lives in `panel-perspective` with the same parameters and behavior.
+If you use `pn.pane.Perspective`, you can switch to `panel-perspective` without changing the parameters, methods or click callbacks in your Python code.
 
 ## Imports
 
@@ -14,9 +14,13 @@ from panel_perspective import PERSPECTIVE_VERSION, Perspective, PerspectiveClick
 
 `pn.extension("perspective")` is no longer required. Perspective 5.12.0, its plugins, themes, and WebAssembly binaries are bundled with `panel-perspective` and loaded on demand the first time a `Perspective` pane is rendered. Declaring `pn.extension("perspective")` still works on Panel versions that discover extensions via the `panel.extensions` entry point.
 
+## Saved HTML and notebooks
+
+Released versions load the viewer, themes and WebAssembly files from the HoloViz CDN for `save(..., resources="cdn")` and notebooks without the Panel server extension. Panel servers and the Jupyter server extension use local files. For a self-contained export, use `save(..., resources="inline")`. Development versions have no CDN release, so CDN exports embed the script and fetch WebAssembly from the configured npm CDN.
+
 ## JavaScript callbacks and model internals
 
-The pane is now built on Panel's `JSComponent` instead of a custom Bokeh TypeScript model. Parameter values live on the Bokeh model's `data` object:
+The pane uses Panel's `JSComponent`. JavaScript callbacks now access parameter values on the Bokeh model's `data` object:
 
 ```python
 # Before
@@ -28,10 +32,14 @@ widget.jslink(perspective_pane, code={"value": "target.data.theme = source.value
 
 `jslink` with a parameter mapping such as `widget.jslink(perspective_pane, value="theme")` and `perspective_pane.controls(jslink=True)` work unchanged.
 
-Code that inspected internal Bokeh model attributes directly should note that:
+If your code reads the Bokeh model directly, update these paths:
 
-- The `ColumnDataSource` now lives at `model.data._source` instead of `model.source`.
-- The column schema now lives at `model.data._schema` instead of `model.schema`.
-- Viewer configuration parameters live on `model.data.<param>` instead of `model.<param>`.
-- `PerspectiveClickEvent` is now a lightweight Python event object with the same `config`, `column_names`, and `row` attributes (dispatched through `JSComponent` custom messages instead of a Bokeh `ModelEvent` subclass).
-- The `window.perspective` and `window.perspective_viewer` globals are no longer injected on `window` because Perspective is imported as an ES module inside the compiled bundle.
+| Value | Old path | New path |
+| --- | --- | --- |
+| ColumnDataSource | `model.source` | `model.data._source` |
+| Column schema | `model.schema` | `model.data._schema` |
+| Viewer parameters | `model.<param>` | `model.data.<param>` |
+
+`PerspectiveClickEvent` is now a Python object with the same `config`, `column_names` and `row` attributes. The viewer sends clicks through `JSComponent` messages rather than Bokeh model events.
+
+The compiled bundle imports Perspective as an ES module, so `window.perspective` and `window.perspective_viewer` are no longer available.

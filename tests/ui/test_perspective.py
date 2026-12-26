@@ -1,11 +1,17 @@
+from pathlib import Path
+from urllib.parse import urlparse
+
 import pandas as pd
 import pytest
 
 pytest.importorskip("playwright")
 
+import bokeh
+from bokeh.util.paths import bokehjsdir
 from panel.config import config
 from panel.layout import Column, Row
-from panel.tests.util import serve_component, wait_until
+from panel.tests.util import CDN_DIST_PATTERN, serve_component, serve_local_dist, wait_until
+from panel.widgets import Button
 from playwright.sync_api import expect
 
 from panel_perspective import PERSPECTIVE_VERSION, Perspective
@@ -99,6 +105,41 @@ def test_perspective_offline_table_and_chart(page, perspective_data):
     expect(page.locator("perspective-viewer td", has_text="foo3")).to_have_count(1)
     expect(page.locator("perspective-viewer-charts-y-bar")).to_have_count(1)
     assert _console_errors(msgs) == []
+
+
+def test_perspective_save_cdn(page, assets, tmp_path):
+    """Even static notebook exports load wasm next to the versioned module."""
+    out = tmp_path / "perspective.html"
+    Perspective({"A": [1]}, columns_config={"A": {"fixed": 1}}).save(str(out), resources="cdn")
+    requested = set()
+    blocked = []
+
+    def serve_asset(route):
+        path = urlparse(route.request.url).path.split(f"/v{assets.version}/")[1]
+        requested.add(path)
+        route.fulfill(path=assets.dist / path, headers={"Access-Control-Allow-Origin": "*"})
+
+    def serve_bokeh(route):
+        name = Path(urlparse(route.request.url).path).name.replace(f"-{bokeh.__version__}", "")
+        route.fulfill(path=Path(bokehjsdir()) / "js" / name)
+
+    def block(route):
+        blocked.append(route.request.url)
+        route.abort()
+
+    page.add_init_script("window.__panel_live_notebook__ = false")
+    page.route("https://**", block)
+    page.route(CDN_DIST_PATTERN, serve_local_dist)
+    page.route("https://cdn.bokeh.org/**", serve_bokeh)
+    page.route(f"{assets.cdn}/**", serve_asset)
+    page.goto(out.as_uri())
+    wait_for_viewer(page)
+    assert _view_data(page) == {"A": [1]}
+    assert blocked == []
+    assert requested == {
+        "panel-perspective.bundle.js", "css/themes.css", "wasm/perspective-viewer.wasm",
+        "wasm/perspective-server.wasm", "wasm/perspective-migrate.wasm",
+    }
 
 
 def test_perspective_save_inline_offline(page, perspective_data, tmp_path):
@@ -306,6 +347,54 @@ def test_perspective_stream(page, perspective_data):
     wait_until(lambda: _view_data(page)["C"] == ["foo5", "foo6", "foo7"], page)
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_perspective_shrinking_rollover(page, mixed):
+    def data(rows):
+        columns = {"A": list(map(float, rows))}
+        if mixed:
+            columns["B"] = list(map(str, rows))
+        return columns
+
+    perspective = Perspective(pd.DataFrame(data(range(5))))
+    stream = Button(label="Stream")
+    stream.on_click(lambda event: perspective.stream(data([4 + stream.clicks]), rollover=3))
+    patch = Button(label="Patch")
+    patch.on_click(lambda event: perspective.patch({"A": [(0, 10.0)]}))
+    serve_component(page, Column(stream, patch, perspective))
+    wait_for_viewer(page)
+
+    def check(expected):
+        wait_until(lambda: _view_data(page)["A"][0] == expected["A"][0], page)
+        assert _view_data(page) == expected
+        assert page.evaluate("""() => {
+          const source = [...Bokeh.documents[0]._all_models.values()].find(m => m.type === "ColumnDataSource")
+          return Object.fromEntries(source.columns().map(col => [col, Array.from(source.get_array(col))]))
+        }""") == expected
+
+    for start in [3, 4]:
+        page.get_by_role("button", name="Stream").click()
+        rows = list(range(start, start + 3))
+        check({"index": rows, **data(rows)})
+    page.get_by_role("button", name="Patch").click()
+    check({"index": rows, **data(rows), "A": [10, 5, 6]})
+
+
+def test_perspective_patch_during_schema_change(page, perspective_data):
+    pane = Perspective(perspective_data)
+    change = Button(label="Change")
+
+    def update(event):
+        pane.object = pd.DataFrame({"X": [1, 2]})
+        pane.patch({"X": [(1, 10)]})
+
+    change.on_click(update)
+    serve_component(page, Column(change, pane))
+    wait_for_viewer(page)
+    page.get_by_role("button", name="Change").click()
+    wait_until(lambda: _save(page)["columns"] == ["index", "X"], page)
+    wait_until(lambda: _view_data(page)["X"] == [1, 10], page)
+
+
 def test_perspective_patch(page, perspective_data):
     perspective = Perspective(perspective_data)
 
@@ -321,12 +410,12 @@ def test_perspective_patch(page, perspective_data):
 
 def test_perspective_update_object_keeps_config(page, perspective_data):
     perspective = Perspective(perspective_data, group_by=["B"])
-
-    serve_component(page, perspective)
+    replace = Button(label="Replace data")
+    replace.on_click(lambda event: perspective.param.update(object=perspective_data.iloc[:3]))
+    serve_component(page, Column(replace, perspective))
 
     wait_for_viewer(page)
-
-    perspective.object = perspective_data.iloc[:3]
+    page.get_by_role("button", name="Replace data").click()
 
     wait_until(lambda: _num_rows(page) == 3, page, timeout=20000)
     wait_until(lambda: _save(page)["group_by"] == ["B"], page, timeout=20000)
@@ -580,62 +669,220 @@ def _hosted_tables(page):
     }""")
 
 
+def test_perspective_unavailable_themes_still_loads_data(page):
+    page.add_init_script("""document.createElement = function(name, ...args) {
+      const el = Document.prototype.createElement.call(this, name, ...args)
+      if (name === 'perspective-viewer') {
+        delete document.createElement
+        Object.defineProperty(el, 'resetThemes', {value: async () => {
+          window.themeFailed = true
+          throw Error('Stylesheet unavailable')
+        }})
+      }
+      return el
+    }""")
+    msgs, _ = serve_component(page, Perspective({"A": [1]}))
+    page.wait_for_function("window.themeFailed", timeout=10000)
+    wait_for_viewer(page)
+    assert _view_data(page) == {"A": [1]}
+    assert _console_errors(msgs) == []
+
+
+@pytest.mark.parametrize("failure", ["update", "restore", "attached"])
+def test_perspective_failed_reload_keeps_previous_table(page, failure):
+    pane = Perspective({"A": [1]})
+    change = Button(label="Change")
+    change.on_click(lambda event: pane.param.update(object={f"B{change.clicks}": [2]}))
+    msgs, _ = serve_component(page, Column(change, pane))
+    wait_for_viewer(page)
+    original = _save(page)["table"]
+    page.locator("perspective-viewer").evaluate("""async (viewer, failure) => {
+      const fail = () => {
+        window.failed = true
+        throw Error('Simulated ' + failure)
+      }
+      if (failure === 'update') {
+        const client = Object.getPrototypeOf(await viewer.getClient())
+        const create = client.table
+        client.table = async function(...args) {
+          client.table = create
+          const table = await create.apply(this, args)
+          table.update = fail
+          const drop = table.delete.bind(table)
+          table.delete = async () => {
+            await drop()
+            throw Error('Simulated cleanup failure')
+          }
+          return table
+        }
+      } else {
+        const restore = viewer.restore.bind(viewer)
+        Object.defineProperty(viewer, 'restore', {configurable: true, value: async config => {
+          delete viewer.restore
+          if (failure === 'attached') await restore(config)
+          fail()
+        }})
+      }
+    }""", failure)
+
+    page.get_by_role("button", name="Change").click()
+    page.wait_for_function("window.failed", timeout=5000)
+    wait_until(lambda: _hosted_tables(page) == [original], page)
+    wait_until(lambda: any(f"Simulated {failure}" in msg.text for msg in msgs), page)
+    assert _view_data(page) == {"A": [1]}
+    page.get_by_role("button", name="Change").click()
+    wait_until(lambda: _view_data(page) == {"B2": [2]}, page)
+    wait_until(lambda: len(_hosted_tables(page)) == 1, page)
+
+
+@pytest.mark.parametrize("method", ["render_esm", "render"])
+def test_perspective_rerender_discards_previous_viewer(page, perspective_data, method):
+    pane = Perspective(perspective_data)
+    serve_component(page, pane)
+    wait_for_viewer(page)
+    model, _ = next(iter(pane._models.values()))
+    previous = _save(page)["table"]
+    page.evaluate("([id, method]) => Bokeh.index.find_one_by_id(id)[method]()", [model.id, method])
+    wait_for_viewer(page)
+    wait_until(lambda: previous not in _hosted_tables(page), page)
+    assert _view_data(page)["A"] == list(range(5))
+
+
+def test_perspective_last_viewer_releases_worker(page, perspective_data):
+    pane = Perspective(perspective_data)
+    toggle = Button(label="Toggle")
+    col = Column(toggle, pane)
+    toggle.on_click(lambda event: col.remove(pane) if pane in col else col.append(pane))
+    serve_component(page, col)
+    wait_for_viewer(page)
+    page.locator("perspective-viewer").evaluate("""async viewer => {
+      const client = Object.getPrototypeOf(await viewer.getClient())
+      const terminate = client.terminate
+      client.terminate = function() {
+        window.terminated = true
+        return terminate.call(this)
+      }
+    }""")
+    page.get_by_role("button", name="Toggle").click()
+    page.wait_for_function("window.terminated", timeout=5000)
+    page.get_by_role("button", name="Toggle").click()
+    wait_for_viewer(page)
+    assert _num_rows(page) == 5
+
+
+def test_perspective_remount_during_worker_release(page):
+    pane = Perspective({"A": [1]})
+    toggle = Button(label="Toggle")
+    col = Column(toggle, pane)
+    toggle.on_click(lambda event: col.remove(pane) if pane in col else col.append(pane))
+    serve_component(page, col)
+    wait_for_viewer(page)
+    page.locator("perspective-viewer").evaluate("""async viewer => {
+      const client = Object.getPrototypeOf(await viewer.getClient())
+      client.terminate = () => { window.terminated = true }
+      const table = Object.getPrototypeOf(await viewer.getTable())
+      const drop = table.delete
+      table.delete = function() {
+        table.delete = drop
+        return new Promise(resolve => {
+          drop.call(this).then(() => { window.finishDelete = resolve })
+        })
+      }
+    }""")
+    page.get_by_role("button", name="Toggle").click()
+    page.wait_for_function("!!window.finishDelete", timeout=5000)
+    # Queue the last table's deletion just before the new viewer acquires
+    # the worker, so teardown resumes before the client promise resolves.
+    page.evaluate("""() => {
+      customElements.whenDefined = name => {
+        const defined = CustomElementRegistry.prototype.whenDefined.call(customElements, name)
+        if (name === 'perspective-viewer') {
+          delete customElements.whenDefined
+          window.finishDelete()
+        }
+        return defined
+      }
+    }""")
+    page.get_by_role("button", name="Toggle").click()
+    wait_for_viewer(page)
+    assert not page.evaluate("window.terminated")
+    assert _view_data(page) == {"A": [1]}
+    page.get_by_role("button", name="Toggle").click()
+    page.wait_for_function("window.terminated", timeout=5000)
+
+
 def test_perspective_remove_frees_table(page, perspective_data):
     p1 = Perspective(perspective_data, height=300)
     p2 = Perspective(perspective_data, height=300)
-    col = Column(p1, p2)
-
+    toggle = Button(label="Toggle")
+    col = Column(toggle, p1, p2)
+    toggle.on_click(lambda event: col.remove(p2) if p2 in col else col.append(p2))
     msgs, _ = serve_component(page, col)
 
     wait_for_viewer(page, count=2)
 
     assert len(_hosted_tables(page)) == 2
 
-    col.remove(p2)
-
+    page.get_by_role("button", name="Toggle").click()
     expect(page.locator("perspective-viewer")).to_have_count(1)
     wait_until(lambda: len(_hosted_tables(page)) == 1, page)
 
-    col.append(p2)
+    page.get_by_role("button", name="Toggle").click()
 
     wait_for_viewer(page, count=2)
     assert _num_rows(page, 1) == 5
     assert _console_errors(msgs) == []
 
 
-def test_perspective_reload_during_removal_frees_table(page, perspective_data):
+@pytest.mark.parametrize("stage", ["create", "restore", "recover"])
+def test_perspective_reload_during_removal_frees_table(page, perspective_data, stage):
     p1 = Perspective(perspective_data, height=300)
     p2 = Perspective(perspective_data, height=300)
-    col = Column(p1, p2)
-
-    serve_component(page, col)
+    change = Button(label="Change")
+    remove = Button(label="Remove")
+    col = Column(change, remove, p1, p2)
+    change.on_click(lambda event: p2.param.update(object=pd.DataFrame({"X": [1, 2], "Y": ["a", "b"]})))
+    remove.on_click(lambda event: col.remove(p2))
+    msgs, _ = serve_component(page, col)
 
     wait_for_viewer(page, count=2)
     assert len(_hosted_tables(page)) == 2
 
-    # Delay creating tables, so that the pane is removed while its viewer
-    # waits for the table of the new schema.
-    page.locator("perspective-viewer").first.evaluate("""async (viewer) => {
-      const proto = Object.getPrototypeOf(await viewer.getClient())
-      const table = proto.table
-      window.__tables_requested = 0
-      window.__tables_created = 0
-      proto.table = async function(...args) {
-        window.__tables_requested++
-        await new Promise((resolve) => setTimeout(resolve, 500))
-        const created = await table.apply(this, args)
-        window.__tables_created++
-        return created
+    page.locator("perspective-viewer").last.evaluate("""async (viewer, stage) => {
+      const pause = () => new Promise(resolve => { window.resume = resolve })
+      if (stage === 'create') {
+        const proto = Object.getPrototypeOf(await viewer.getClient())
+        const table = proto.table
+        proto.table = async function(...args) {
+          await pause()
+          const created = await table.apply(this, args)
+          window.finished = true
+          return created
+        }
+      } else {
+        const restore = viewer.restore.bind(viewer)
+        let first = true
+        Object.defineProperty(viewer, 'restore', {value: async config => {
+          if (stage === 'recover' && first) {
+            first = false
+            await restore(config)
+            throw Error('Simulated reload failure')
+          }
+          await pause()
+          window.finished = true
+          throw Error('Simulated removal during restore')
+        }})
       }
-    }""")
+    }""", stage)
 
-    p2.object = pd.DataFrame({"X": [1, 2], "Y": ["a", "b"]})
-    wait_until(lambda: page.evaluate("() => window.__tables_requested") == 1, page)
-    col.remove(p2)
-
+    page.get_by_role("button", name="Change").click()
+    page.wait_for_function("!!window.resume", timeout=5000)
+    page.get_by_role("button", name="Remove").click()
     expect(page.locator("perspective-viewer")).to_have_count(1)
-    wait_until(lambda: page.evaluate("() => window.__tables_created") == 1, page)
+    page.evaluate("window.resume()")
+    page.wait_for_function("window.finished")
     wait_until(lambda: len(_hosted_tables(page)) == 1, page)
+    assert not [msg.text for msg in msgs if "Simulated" in msg.text]
 
 
 def test_perspective_changes_while_loading_are_applied(page, perspective_data):
