@@ -55,7 +55,7 @@ PERSPECTIVE_VERSION = "5.12.0"
 
 DEFAULT_THEME = "pro"
 
-THEMES = [
+THEMES = [  # cleanup: ignore[single-use-constant] Public list of supported themes.
     "blueprint", "botanical", "dracula", "eggplant", "gruvbox", "gruvbox-dark",
     "ledger", "material", "material-dark", "monokai", "nord", "phosphor", "pro",
     "pro-dark", "solarized", "solarized-dark", "vaporwave", "velvet",
@@ -128,9 +128,7 @@ class PerspectiveClickEvent:
 
 
 class Plugin(Enum):
-    """The plugins (grids/charts) available in Perspective. Pass these into
-    the `plugin` arg in `Perspective`.
-    """
+    """Viewer plugins. Pass the string value, for example `Plugin.GRID.value`, to `plugin`."""
 
     HYPERGRID = "hypergrid"
     GRID = "datagrid"
@@ -158,18 +156,11 @@ class Plugin(Enum):
 
     @staticmethod
     def options() -> list[str]:
-        """
-        Returns the list of options of the PerspectiveViewer, like Hypergrid, Grid etc.
-
-        Returns
-        -------
-        options: list
-          A list of available options
-        """
+        """Return the accepted values of `Perspective.plugin`."""
         return [c.value for c in Plugin]
 
 
-def deconstruct_pandas(data, kwargs=None):
+def deconstruct_pandas(data, kwargs=None):  # cleanup: ignore[file-order] Keep the pandas adapter next to its pane.
     """
     Given a dataframe, flatten it by resetting the index and memoizing
     the pivots that were applied.
@@ -320,8 +311,7 @@ def deconstruct_pandas(data, kwargs=None):
 
 class Perspective(BundledComponent, JSComponent, Pane, ReactiveData):
     """
-    The `Perspective` pane provides an interactive visualization component for
-    large, real-time datasets built on the Perspective project.
+    Display a pivot table or WebGL chart with the Perspective viewer.
 
     Reference: https://panel-extensions.github.io/panel-perspective/
 
@@ -331,45 +321,45 @@ class Perspective(BundledComponent, JSComponent, Pane, ReactiveData):
     """
 
     aggregates = param.Dict(default=None, nested_refs=True, doc="""
-      How to aggregate. For example {"x": "distinct count"}""")
+      Aggregation by column when grouping rows, for example {"x": "distinct count"}.""")
 
     columns: list[str | int] = param.List(default=None, item_type=(str, int), nested_refs=True, doc="""
-      A list of source columns to show as columns. For example ["x", "y"]""")  # type: ignore[assignment]
+      Columns to display, in order. By default the viewer shows all columns.""")  # type: ignore[assignment]
 
     columns_config = param.Dict(default=None, nested_refs=True, doc="""
-      Column configuration allowing specification of formatters, coloring
-      and a variety of other attributes for each column.""")
+      Display options keyed by column name, such as number formats and colors.""")
 
     editable = param.Boolean(default=True, allow_None=True, doc="""
       Whether the cells of the datagrid can be edited. Edits are applied
       to the data in the browser and are not synced back to Python.""")
 
     expressions = param.ClassSelector(class_=(dict, list), default=None, nested_refs=True, doc="""
-      A list of expressions computing new columns from existing columns.
-      For example ['"x"+"index"']""")
+      Expressions for computed columns, as a list or a mapping from names to
+      expressions, for example {"total": '"x" + "y"'}.""")
 
     split_by: list[str | int] = param.List(default=None, item_type=(str, int), nested_refs=True, doc="""
-      A list of source columns to pivot by. For example ["x", "y"]""")  # type: ignore[assignment]
+      Columns whose distinct values form column groups in the pivot table.""")  # type: ignore[assignment]
 
     filters: list[tuple[str | int, str, t.Any] | list[t.Any]] | None = param.List(
         default=None, item_type=(tuple, list), nested_refs=True, doc="""
-      How to filter. For example [["x", "<", 3],["y", "contains", "abc"]]""")  # type: ignore[assignment]
+      Row filters, for example [["x", "<", 3], ["y", "contains", "abc"]].""")  # type: ignore[assignment]
 
     min_width = param.Integer(default=420, bounds=(0, None), allow_None=True, doc="""
         Minimal width of the component (in pixels) if width is adjustable.""")
 
     object = param.Parameter(doc="""
-      The plot data declared as a dictionary of arrays or a DataFrame.""")
+      Data to display: a dictionary of lists or arrays, a pandas or Polars
+      DataFrame, or a PyArrow Table.""")
 
     group_by: list[str | int] = param.List(default=None, item_type=(str, int), doc="""
-      A list of source columns to group by. For example ["x", "y"]""")  # type: ignore[assignment]
+      Columns to group rows by, from the outermost to the innermost group.""")  # type: ignore[assignment]
 
     selectable = param.Boolean(default=True, allow_None=True, doc="""
-      Whether rows of the datagrid can be selected, when it is not editable.""")
+      Whether rows can be selected when the datagrid is not editable.""")
 
     sort: list[str | int | tuple[str, SortLiteral] | list[str]] | None = param.List(
         default=None, item_type=(str, int, tuple, list), doc="""
-      How to sort. For example [["x","desc"]]""")  # type: ignore[assignment]
+      Sort order by column, for example [["x", "desc"]].""")  # type: ignore[assignment]
 
     plugin: t.Literal[
         "hypergrid", "datagrid", "d3_y_bar", "d3_x_bar", "d3_xy_line", "d3_y_line",
@@ -377,10 +367,10 @@ class Perspective(BundledComponent, JSComponent, Pane, ReactiveData):
         "d3_heatmap", "d3_candlestick", "d3_ohlc", "box", "density",
         "map_scatter", "map_line", "map_density",
     ] = param.Selector(default=Plugin.GRID.value, objects=Plugin.options(), doc="""
-      The name of a plugin to display the data. For example hypergrid or d3_xy_scatter.""")  # type: ignore[assignment]
+      Viewer plugin, for example "datagrid" or "d3_xy_scatter".""")  # type: ignore[assignment]
 
     plugin_config = param.Dict(default={}, nested_refs=True, doc="""
-      Configuration for the PerspectiveViewerPlugin.""")
+      Options for the current plugin, such as "scroll_lock" for the datagrid.""")
 
     settings = param.Boolean(default=True, doc="""
       Whether to show the settings menu.""")
@@ -390,9 +380,8 @@ class Perspective(BundledComponent, JSComponent, Pane, ReactiveData):
         "ledger", "material", "material-dark", "monokai", "nord", "phosphor", "pro",
         "pro-dark", "solarized", "solarized-dark", "vaporwave", "velvet",
     ] = param.Selector(default=DEFAULT_THEME, objects=THEMES, doc="""
-      The style of the PerspectiveViewer. For example pro-dark. If not
-      provided it follows pn.config.theme, as specified in the
-      Perspective.THEME_CONFIGURATION dictionary.""")  # type: ignore[assignment]
+      Viewer theme. Defaults to "pro-dark" when pn.config.theme is "dark"
+      and "pro" otherwise.""")  # type: ignore[assignment]
 
     title = param.String(default=None, doc="""
       Title for the Perspective viewer.""")
@@ -597,6 +586,7 @@ class Perspective(BundledComponent, JSComponent, Pane, ReactiveData):
             super()._stream((stream, self._data), rollover)
 
         def stream(self, stream_value, rollover: int | None = None, reset_index: bool = True) -> None:
+            """Append rows, optionally keeping only the latest `rollover` rows."""
             # Use the DataFrame path for rows too: 1.11 drops rollover for dicts
             # and Series, and loses the index name when resetting a DataFrame.
             if isinstance(self._processed, dict) or is_indexless(self._processed) or "pandas" not in sys.modules:
