@@ -11,11 +11,11 @@ import json
 import mimetypes
 import sys
 import typing as t
+import weakref
 from contextlib import nullcontext
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from weakref import ReferenceType, WeakKeyDictionary, ref
 
 import bokeh.core.properties as bp
 import numpy as np
@@ -70,7 +70,7 @@ mimetypes.add_type("application/wasm", ".wasm")
 
 _STRETCH_HEIGHT = ("stretch_height", "stretch_both", "scale_height", "scale_both")
 
-_INLINE_WASM_BUNDLES: WeakKeyDictionary[Document, ReferenceType[ESMBundle]] = WeakKeyDictionary()
+_INLINE_WASM_BUNDLES: weakref.WeakKeyDictionary[Document, weakref.ReferenceType[ESMBundle]] = weakref.WeakKeyDictionary()
 
 
 @functools.cache
@@ -99,7 +99,7 @@ def _shared_wasm_bundle(doc: Document | None) -> ESMBundle | None:
     shared = cached() if cached else None
     if shared is None or shared.document not in (None, doc):
         shared = ESMBundle(source=payload)
-        _INLINE_WASM_BUNDLES[doc] = ref(shared)
+        _INLINE_WASM_BUNDLES[doc] = weakref.ref(shared)
     return shared
 
 
